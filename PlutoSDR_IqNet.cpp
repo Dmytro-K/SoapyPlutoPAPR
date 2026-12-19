@@ -23,19 +23,17 @@
 // (and the expected sync counter by the number of skipped sync bursts); the next
 // sync burst is still checked, so an inconsistency falls back to the magic search.
 
+#include "PlutoSDR_IqNet.hpp"
 #include "SoapyPlutoSDR.hpp"
-#include "iqnet_proto.h"
 
 #include <algorithm>
 #include <arpa/inet.h>
 #include <cerrno>
-#include <chrono>
 #include <climits>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
 #include <netdb.h>
-#include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <stdexcept>
@@ -47,13 +45,13 @@
 #define MSG_NOSIGNAL 0
 #endif
 
+using namespace iqnet;
+
 static_assert(sizeof(iqnet_hdr) == IQNET_HDR_LEN, "iqnet_hdr must be 16 bytes");
 static_assert(IQNET_BURST == CS12_BURST, "iqnet payload granularity must be one CS12 burst");
 
 namespace
 {
-
-typedef std::chrono::steady_clock clk;
 
 constexpr unsigned UDP_BATCH = 64;  // datagrams per recvmmsg()
 // one receive slot holds the largest datagram of either path (jumbo with path=pl), rounded
@@ -64,6 +62,7 @@ constexpr int CTRL_START_MS = 10000;  // the board allocates and enables the IIO
 constexpr int CTRL_STOP_MS = 12000;   // STOP returns after every in-flight block is back
                                       // (the board may take up to 10 s)
 constexpr int CTRL_STATS_MS = 1000;
+constexpr int CTRL_CAPS_MS = 2000;
 // a datagram older than this (bytes before the expected offset) is not reordering but a
 // different stream (e.g. stale datagrams of the previous START): resynchronise to it
 constexpr uint64_t REORDER_WINDOW = 4u << 20;
@@ -78,11 +77,10 @@ struct udp_mmsg
 };
 #endif
 
-// datagram payload the board is asked for (and assumed before the START reply)
-size_t requested_payload(const IqNetConfig &cfg)
+}  // namespace
+
+namespace iqnet
 {
-    return cfg.payload != 0 ? cfg.payload : size_t(IQNET_DEFAULT_PAYLOAD);
-}
 
 uint32_t get_le32(const uint8_t *p)
 {
@@ -92,6 +90,20 @@ uint32_t get_le32(const uint8_t *p)
 uint64_t get_le64(const uint8_t *p)
 {
     return uint64_t(get_le32(p)) | uint64_t(get_le32(p + 4)) << 32;
+}
+
+void put_le32(uint8_t *p, const uint32_t v)
+{
+    p[0] = uint8_t(v);
+    p[1] = uint8_t(v >> 8);
+    p[2] = uint8_t(v >> 16);
+    p[3] = uint8_t(v >> 24);
+}
+
+void put_le64(uint8_t *p, const uint64_t v)
+{
+    put_le32(p, uint32_t(v));
+    put_le32(p + 4, uint32_t(v >> 32));
 }
 
 void set_cloexec(const int fd)
@@ -108,32 +120,18 @@ std::string addr_str(const in_addr &a)
     return s;
 }
 
-int ms_until(const clk::time_point &deadline)
+clk::time_point deadline_in(const long timeoutUs)
 {
-    const long long ms =
-        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - clk::now()).count();
-    return ms <= 0 ? 0 : int(std::min<long long>(ms, INT_MAX));
+    const long long max = 365LL * 24 * 3600 * 1000000;
+    const long long us = std::min<long long>(std::max(timeoutUs, 0L), max);
+    return clk::now() + std::chrono::microseconds(us);
 }
 
-// bytes per output element of the host stream format
-size_t host_elem_size(const plutosdrStreamFormat f)
+int ms_until(const clk::time_point &deadline)
 {
-    switch (f)
-    {
-        case PLUTO_SDR_CF32:
-        case PLUTO_SDR_CF32_TEZUKA:
-            return 2 * sizeof(float);
-        case PLUTO_SDR_CS16:
-        case PLUTO_SDR_CS16_TEZUKA:
-            return 2 * sizeof(int16_t);
-        case PLUTO_SDR_CS12:
-        case PLUTO_SDR_CS12_TEZUKA:
-            return 3;
-        case PLUTO_SDR_CS8:
-        case PLUTO_SDR_CS8_TEZUKA:
-            return 2 * sizeof(int8_t);
-    }
-    return 2 * sizeof(int16_t);
+    const long long us =
+        std::chrono::duration_cast<std::chrono::microseconds>(deadline - clk::now()).count();
+    return us <= 0 ? 0 : int(std::min<long long>((us + 999) / 1000, INT_MAX));
 }
 
 const char *wire_mode(const WireFormat w)
@@ -141,23 +139,73 @@ const char *wire_mode(const WireFormat w)
     return w == WIRE_CS12 ? "cs12" : w == WIRE_CS8 ? "cs8" : "cs16";
 }
 
-// Connect the control socket (IPv4 only: the board sends UDP to the IPv4 TCP peer).
-int ctrl_connect(const std::string &host, in_addr &peer, std::string &err)
+size_t stream_payload(const IqNetConfig &cfg, const WireFormat wire, const size_t nch,
+                      const size_t max)
 {
+    // the protocol wants a multiple of 24 in every mode; only two-channel CS12 needs more
+    const size_t unit = wire == WIRE_CS12 ? nch * CS12_BURST : size_t(IQNET_BURST);
+    const size_t want = cfg.payload != 0 ? cfg.payload : size_t(IQNET_DEFAULT_PAYLOAD);
+    return std::max(std::min(want, max) / unit * unit, unit);
+}
+
+bool stats_value(const std::string &line, const char *key, unsigned long long &v)
+{
+    const size_t kl = strlen(key);
+    size_t p = line.find(' ');
+    while (p != std::string::npos)
+    {
+        p = line.find_first_not_of(" \t", p);
+        if (p == std::string::npos)
+            break;
+        const size_t e = std::min(line.find_first_of(" \t", p), line.size());
+        if (e - p > kl + 1 && line.compare(p, kl, key) == 0 && line[p + kl] == '=')
+        {
+            const std::string val = line.substr(p + kl + 1, e - p - kl - 1);
+            char *end = nullptr;
+            errno = 0;
+            const unsigned long long r = strtoull(val.c_str(), &end, 10);
+            if (errno == 0 && end != nullptr && *end == 0 && val[0] >= '0' && val[0] <= '9')
+            {
+                v = r;
+                return true;
+            }
+        }
+        p = e;
+    }
+    return false;
+}
+
+Ctrl::~Ctrl()
+{
+    close();
+}
+
+void Ctrl::close()
+{
+    if (fd >= 0)
+        ::close(fd);
+    fd = -1;
+    in.clear();
+}
+
+// IPv4 only: the board sends UDP to the IPv4 TCP peer
+bool Ctrl::open(const std::string &host, const uint16_t tcp_port, std::string &err)
+{
+    close();
+
     struct addrinfo hints;
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_STREAM;
     struct addrinfo *res = nullptr;
-    const std::string port = std::to_string(IQNET_CTRL_PORT);
+    const std::string port = std::to_string(tcp_port);
     const int rc = getaddrinfo(host.c_str(), port.c_str(), &hints, &res);
     if (rc != 0)
     {
         err = "cannot resolve " + host + ": " + gai_strerror(rc);
-        return -1;
+        return false;
     }
 
-    int fd = -1;
     for (const struct addrinfo *ai = res; ai != nullptr; ai = ai->ai_next)
     {
         const in_addr a = ((const struct sockaddr_in *)ai->ai_addr)->sin_addr;
@@ -202,19 +250,18 @@ int ctrl_connect(const std::string &host, in_addr &peer, std::string &err)
             break;
         }
         err = "connect " + addr_str(a) + ":" + port + ": " + strerror(errno);
-        close(fd);
-        fd = -1;
+        close();
     }
     freeaddrinfo(res);
-    return fd;
+    return fd >= 0;
 }
 
-bool send_all(const int fd, const std::string &s)
+bool Ctrl::send_all(const std::string &s)
 {
     size_t off = 0;
     while (off < s.size())
     {
-        const ssize_t r = send(fd, s.data() + off, s.size() - off, MSG_NOSIGNAL);
+        const ssize_t r = ::send(fd, s.data() + off, s.size() - off, MSG_NOSIGNAL);
         if (r < 0 && errno == EINTR)
             continue;
         if (r <= 0)
@@ -224,57 +271,147 @@ bool send_all(const int fd, const std::string &s)
     return true;
 }
 
-// pop one complete line (without "\r\n") from buf
-bool pop_line(std::string &buf, std::string &line)
+// one complete line, without "\r\n"
+bool Ctrl::pop_line(std::string &line)
 {
-    const size_t nl = buf.find('\n');
+    const size_t nl = in.find('\n');
     if (nl == std::string::npos)
         return false;
-    line = buf.substr(0, nl);
-    buf.erase(0, nl + 1);
+    line = in.substr(0, nl);
+    in.erase(0, nl + 1);
     if (!line.empty() && line[line.size() - 1] == '\r')
         line.resize(line.size() - 1);
     return true;
 }
 
-// Value of `key` in a "STATS key=value key=value ..." line. Tolerant: unknown keys,
-// tokens without '=' and non-numeric values are skipped.
-bool stats_value(const std::string &line, const char *key, unsigned long long &v)
+bool Ctrl::read_line(const int timeout_ms, std::string &line)
 {
-    const size_t kl = strlen(key);
-    size_t p = line.find(' ');
-    while (p != std::string::npos)
+    const clk::time_point deadline = clk::now() + std::chrono::milliseconds(timeout_ms);
+    while (!pop_line(line))
     {
-        p = line.find_first_not_of(" \t", p);
-        if (p == std::string::npos)
-            break;
-        const size_t e = std::min(line.find_first_of(" \t", p), line.size());
-        if (e - p > kl + 1 && line.compare(p, kl, key) == 0 && line[p + kl] == '=')
-        {
-            const std::string val = line.substr(p + kl + 1, e - p - kl - 1);
-            char *end = nullptr;
-            errno = 0;
-            const unsigned long long r = strtoull(val.c_str(), &end, 10);
-            if (errno == 0 && end != nullptr && *end == 0 && val[0] >= '0' && val[0] <= '9')
-            {
-                v = r;
-                return true;
-            }
-        }
-        p = e;
+        if (fd < 0)
+            return false;
+        struct pollfd p = {fd, POLLIN, 0};
+        const int r = poll(&p, 1, ms_until(deadline));
+        if (r < 0 && errno == EINTR)
+            continue;
+        if (r <= 0)
+            return false;
+        char tmp[512];
+        const ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            return false;
+        in.append(tmp, size_t(n));
     }
-    return false;
+    return true;
 }
 
-}  // namespace
+bool Ctrl::service()
+{
+    char tmp[512];
+    const ssize_t n = ::recv(fd, tmp, sizeof(tmp), MSG_DONTWAIT);
+    if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
+    {
+        SoapySDR_logf(SOAPY_SDR_ERROR,
+                      "iqnet: control connection to %s closed, stream stopped by board",
+                      addr_str(peer).c_str());
+        close();
+        return false;
+    }
+    if (n > 0)
+    {
+        in.append(tmp, size_t(n));
+        std::string line;
+        while (pop_line(line))
+            SoapySDR_logf(SOAPY_SDR_WARNING, "iqnet board: %s", line.c_str());
+    }
+    return true;
+}
+
+Wake::Wake()
+{
+    if (pipe(fds) != 0)
+        throw std::runtime_error(std::string("iqnet: pipe: ") + strerror(errno));
+    for (const int fd : fds)
+    {
+        set_cloexec(fd);
+        fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+    }
+}
+
+Wake::~Wake()
+{
+    ::close(fds[0]);
+    ::close(fds[1]);
+}
+
+void Wake::set()
+{
+    // a full pipe is as good as one more byte: the reading end is readable
+    const ssize_t r = write(fds[1], "", 1);
+    (void)r;
+}
+
+void Wake::clear()
+{
+    char tmp[16];
+    while (read(fds[0], tmp, sizeof(tmp)) > 0)
+    {
+    }
+}
+
+bool query_caps(const IqNetConfig &cfg, Caps &caps, std::string &err)
+{
+    caps = Caps();
+    Ctrl ctrl;
+    if (!ctrl.open(cfg.host, cfg.ctrl_port, err))
+    {
+        err += " (is iqnetd running on the board?)";
+        return false;
+    }
+
+    // The daemon may refuse the connection ("ERR busy") and close it before it reads anything.
+    // Older daemons answer "ERR unknown command", or nothing while they serve another
+    // connection.
+    std::string line;
+    ctrl.send_all("CAPS\n");
+    if (!ctrl.read_line(CTRL_CAPS_MS, line) || line.compare(0, 8, "ERR busy") == 0)
+    {
+        err = addr_str(ctrl.peer) +
+              (line.empty() ? " does not answer CAPS: it serves another connection, or its "
+                              "firmware is too old"
+                            : " has no free control connection: " + line);
+        return false;
+    }
+    if (line.compare(0, 5, "CAPS ") != 0)
+    {
+        SoapySDR_logf(SOAPY_SDR_DEBUG, "iqnet: no CAPS from %s (%s)", addr_str(ctrl.peer).c_str(),
+                      line.c_str());
+        return true;
+    }
+    unsigned long long v = 0;
+    caps.pl = stats_value(line, "pl", v) && v != 0;
+    caps.tx = stats_value(line, "tx", v) && v != 0;
+    if (stats_value(line, "decim", v) && v != 0)
+        caps.decim = unsigned(v);
+    if (stats_value(line, "interp", v) && v != 0)
+        caps.interp = unsigned(v);
+    if (stats_value(line, "channels", v) && v != 0)
+        caps.channels = unsigned(v);
+    return true;
+}
+
+}  // namespace iqnet
 
 struct rx_streamer::UdpRx
 {
     IqNetConfig cfg;
+    unsigned decim = 1;
     int udp_fd = -1;
-    int ctrl_fd = -1;
-    in_addr board = {};   // TCP peer address = expected UDP source address
-    std::string ctrl_in;  // control bytes received but not consumed yet
+    Ctrl ctrl;  // its peer address is the expected UDP source address
+    Wake wake;
     bool started = false;
     size_t payload_len = 0;
     size_t block_size = 0;
@@ -306,39 +443,6 @@ struct rx_streamer::UdpRx
     uint64_t datagrams = 0, bytes = 0, gaps = 0, lost_datagrams = 0, lost_bytes = 0;
     uint64_t board_gaps = 0, board_lost_bytes = 0;
     uint64_t late = 0, bad = 0, foreign = 0, restarts = 0;
-
-    void close_ctrl()
-    {
-        if (ctrl_fd >= 0)
-            close(ctrl_fd);
-        ctrl_fd = -1;
-        ctrl_in.clear();
-    }
-
-    // read one reply line from the control socket
-    bool read_line(const int timeout_ms, std::string &line)
-    {
-        const clk::time_point deadline = clk::now() + std::chrono::milliseconds(timeout_ms);
-        while (!pop_line(ctrl_in, line))
-        {
-            if (ctrl_fd < 0)
-                return false;
-            struct pollfd p = {ctrl_fd, POLLIN, 0};
-            const int r = poll(&p, 1, ms_until(deadline));
-            if (r < 0 && errno == EINTR)
-                continue;
-            if (r <= 0)
-                return false;
-            char tmp[512];
-            const ssize_t n = ::recv(ctrl_fd, tmp, sizeof(tmp), 0);
-            if (n < 0 && errno == EINTR)
-                continue;
-            if (n <= 0)
-                return false;
-            ctrl_in.append(tmp, size_t(n));
-        }
-        return true;
-    }
 
     int recv_batch()
     {
@@ -390,7 +494,6 @@ struct rx_streamer::UdpRx
 
     ~UdpRx()
     {
-        close_ctrl();
         if (udp_fd >= 0)
             close(udp_fd);
     }
@@ -403,9 +506,6 @@ void rx_streamer::UdpRxDeleter::operator()(UdpRx *p) const
 
 void rx_streamer::udp_open(const IqNetConfig &net)
 {
-    if (channel_list.size() != (wire_format == WIRE_CS16 ? 2u : 1u))
-        throw std::runtime_error("tezuka_transport=udp supports RX channel 0 only");
-
     udp.reset(new UdpRx);
     UdpRx &u = *udp;
     u.cfg = net;
@@ -466,17 +566,37 @@ size_t rx_streamer::udp_mtu() const
 {
     // samples in one full recvmmsg() batch of full-size datagrams (the START reply's
     // payload_len once streaming, the requested payload before)
-    const size_t payload = udp->payload_len != 0 ? udp->payload_len : requested_payload(udp->cfg);
-    const size_t bytes = size_t(UDP_BATCH) * payload;
-    if (wire_format == WIRE_CS12)
-        return bytes / CS12_BURST * 8;
-    return bytes / (wire_format == WIRE_CS8 ? 2 : 4);
+    const size_t payload = udp->payload_len != 0 ? udp->payload_len : udp_payload();
+    return UDP_BATCH * payload / wire_unit_bytes(wire_format, nch) *
+           wire_unit_samples(wire_format);
+}
+
+size_t rx_streamer::udp_payload() const
+{
+    return stream_payload(udp->cfg, wire_format, nch,
+                          udp->cfg.pl ? IQNET_MAX_PAYLOAD : IQNET_STD_PAYLOAD);
+}
+
+void rx_streamer::set_decimation(const unsigned decim)
+{
+    if (udp)
+        udp->decim = decim;
+}
+
+void rx_streamer::udp_interrupt()
+{
+    udp->wake.set();
+}
+
+void rx_streamer::udp_resume()
+{
+    udp->wake.clear();
 }
 
 int rx_streamer::udp_start()
 {
     UdpRx &u = *udp;
-    u.close_ctrl();
+    u.ctrl.close();
     u.reset_stream();
     u.started = false;
 
@@ -484,40 +604,47 @@ int rx_streamer::udp_start()
     u.drain();
 
     std::string err;
-    u.ctrl_fd = ctrl_connect(u.cfg.host, u.board, err);
-    if (u.ctrl_fd < 0)
+    if (!u.ctrl.open(u.cfg.host, u.cfg.ctrl_port, err))
     {
         SoapySDR_logf(SOAPY_SDR_ERROR, "iqnet: %s (is iqnetd running on the board?)", err.c_str());
         return SOAPY_SDR_STREAM_ERROR;
     }
 
-    // path= and payload= only when they differ from the board defaults, so a default
-    // request is the same START line the board accepted before the PL path existed
-    const size_t want_payload = requested_payload(u.cfg);
+    // options only when they differ from the board defaults, so a default request is the
+    // same START line the board accepted before they existed
+    const size_t want_payload = udp_payload();
+    if (u.cfg.payload != 0 && want_payload != u.cfg.payload)
+        SoapySDR_logf(SOAPY_SDR_INFO, "iqnet: RX payload rounded down to %lu bytes for %s",
+                      (unsigned long)want_payload, wire_mode(wire_format));
     std::string opts;
     if (u.cfg.pl)
         opts += " path=pl";
+    if (chan_mask != 1)
+        opts += " channels=" + std::to_string(chan_mask);
+    if (u.decim != 1)
+        opts += " decim=" + std::to_string(u.decim);
     if (want_payload != IQNET_DEFAULT_PAYLOAD)
         opts += " payload=" + std::to_string(want_payload);
     opts += u.cfg.start_options;
     const std::string cmd =
         "START " + std::to_string(u.cfg.udp_port) + " " + wire_mode(wire_format) + opts + "\n";
     std::string reply;
-    if (!send_all(u.ctrl_fd, cmd) || !u.read_line(CTRL_START_MS, reply))
+    if (!u.ctrl.send_all(cmd) || !u.ctrl.read_line(CTRL_START_MS, reply))
     {
         SoapySDR_logf(SOAPY_SDR_ERROR, "iqnet: no reply to START from %s",
-                      addr_str(u.board).c_str());
-        u.close_ctrl();
+                      addr_str(u.ctrl.peer).c_str());
+        u.ctrl.close();
         return SOAPY_SDR_STREAM_ERROR;
     }
 
     unsigned long payload_len = 0, block_size = 0;
     if (sscanf(reply.c_str(), "OK %lu %lu", &payload_len, &block_size) != 2 || payload_len == 0 ||
-        payload_len % IQNET_BURST != 0 || payload_len > IQNET_MAX_PAYLOAD)
+        payload_len % IQNET_BURST != 0 || payload_len > IQNET_MAX_PAYLOAD ||
+        (wire_format == WIRE_CS12 && payload_len % wire_unit_bytes(wire_format, nch) != 0))
     {
-        SoapySDR_logf(SOAPY_SDR_ERROR, "iqnet: START refused by %s: %s", addr_str(u.board).c_str(),
-                      reply.c_str());
-        u.close_ctrl();
+        SoapySDR_logf(SOAPY_SDR_ERROR, "iqnet: START refused by %s: %s",
+                      addr_str(u.ctrl.peer).c_str(), reply.c_str());
+        u.ctrl.close();
         return SOAPY_SDR_STREAM_ERROR;
     }
 
@@ -533,13 +660,13 @@ int rx_streamer::udp_start()
         SoapySDR_logf(SOAPY_SDR_INFO,
                       "iqnet: streaming %s from the PL streamer of %s to UDP port %u, "
                       "%lu B/datagram",
-                      wire_mode(wire_format), addr_str(u.board).c_str(), (unsigned)u.cfg.udp_port,
-                      payload_len);
+                      wire_mode(wire_format), addr_str(u.ctrl.peer).c_str(),
+                      (unsigned)u.cfg.udp_port, payload_len);
     else
         SoapySDR_logf(SOAPY_SDR_INFO,
                       "iqnet: streaming %s from %s to UDP port %u, %lu B/datagram, %lu B/block",
-                      wire_mode(wire_format), addr_str(u.board).c_str(), (unsigned)u.cfg.udp_port,
-                      payload_len, block_size);
+                      wire_mode(wire_format), addr_str(u.ctrl.peer).c_str(),
+                      (unsigned)u.cfg.udp_port, payload_len, block_size);
     return 0;
 }
 
@@ -549,10 +676,10 @@ void rx_streamer::udp_stop()
         return;
     UdpRx &u = *udp;
 
-    if (u.ctrl_fd >= 0)
+    if (u.ctrl.fd >= 0)
     {
         std::string line;
-        if (send_all(u.ctrl_fd, "STATS\n") && u.read_line(CTRL_STATS_MS, line))
+        if (u.ctrl.send_all("STATS\n") && u.ctrl.read_line(CTRL_STATS_MS, line))
         {
             SoapySDR_logf(SOAPY_SDR_INFO, "iqnet board: %s", line.c_str());
             unsigned long long ovf = 0, shrt = 0, serr = 0, ldrop = 0;
@@ -569,10 +696,10 @@ void rx_streamer::udp_stop()
                 SoapySDR_logf(SOAPY_SDR_WARNING,
                               "iqnet board: PL streamer dropped %llu Linux frames", ldrop);
         }
-        if (!send_all(u.ctrl_fd, "STOP\n") || !u.read_line(CTRL_STOP_MS, line) ||
+        if (!u.ctrl.send_all("STOP\n") || !u.ctrl.read_line(CTRL_STOP_MS, line) ||
             line.compare(0, 2, "OK") != 0)
             SoapySDR_logf(SOAPY_SDR_WARNING, "iqnet: STOP not confirmed (%s)", line.c_str());
-        u.close_ctrl();
+        u.ctrl.close();
     }
 
     if (u.started)
@@ -605,10 +732,12 @@ int rx_streamer::udp_fill(const long long waitUs)
 
     if (waitUs > 0)
     {
-        struct pollfd fds[2] = {{u.udp_fd, POLLIN, 0}, {u.ctrl_fd, POLLIN, 0}};
-        const nfds_t nfds = u.ctrl_fd >= 0 ? 2 : 1;
-        const int ms = int(std::min<long long>((waitUs + 999) / 1000, INT_MAX));
-        const int r = poll(fds, nfds, ms);
+        struct pollfd fds[3] = {
+            {u.udp_fd, POLLIN, 0}, {u.ctrl.fd, POLLIN, 0}, {u.wake.fd(), POLLIN, 0}};
+        // nothing more will come once the board has hung up; what is queued still counts
+        const bool hung_up = u.ctrl.fd < 0;
+        const int ms = hung_up ? 0 : int(std::min<long long>((waitUs + 999) / 1000, INT_MAX));
+        const int r = poll(fds, 3, ms);
         if (r < 0)
         {
             if (errno == EINTR)
@@ -616,30 +745,11 @@ int rx_streamer::udp_fill(const long long waitUs)
             SoapySDR_logf(SOAPY_SDR_ERROR, "iqnet: poll: %s", strerror(errno));
             return SOAPY_SDR_STREAM_ERROR;
         }
-        if (r == 0)
-            return 0;
         if ((fds[0].revents & POLLIN) == 0)
         {
-            if (nfds < 2 || fds[1].revents == 0)
-                return 0;
             // control socket readable while no data is queued
-            char tmp[512];
-            const ssize_t n = ::recv(u.ctrl_fd, tmp, sizeof(tmp), MSG_DONTWAIT);
-            if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
-            {
-                SoapySDR_logf(SOAPY_SDR_ERROR,
-                              "iqnet: control connection to %s closed, stream stopped by board",
-                              addr_str(u.board).c_str());
-                u.close_ctrl();
+            if (hung_up || (fds[1].revents != 0 && !u.ctrl.service()))
                 return SOAPY_SDR_STREAM_ERROR;
-            }
-            if (n > 0)
-            {
-                u.ctrl_in.append(tmp, size_t(n));
-                std::string line;
-                while (pop_line(u.ctrl_in, line))
-                    SoapySDR_logf(SOAPY_SDR_WARNING, "iqnet board: %s", line.c_str());
-            }
             return 0;
         }
     }
@@ -659,12 +769,12 @@ int rx_streamer::udp_fill(const long long waitUs)
         const uint8_t *d = u.slab.data() + size_t(i) * UDP_SLOT;
         const size_t len = m.msg_len;
 
-        if (u.from[i].sin_addr.s_addr != u.board.s_addr)
+        if (u.from[i].sin_addr.s_addr != u.ctrl.peer.s_addr)
         {
             if (u.foreign++ == 0)
                 SoapySDR_logf(SOAPY_SDR_WARNING,
                               "iqnet: ignoring datagrams from %s (expected source %s)",
-                              addr_str(u.from[i].sin_addr).c_str(), addr_str(u.board).c_str());
+                              addr_str(u.from[i].sin_addr).c_str(), addr_str(u.ctrl.peer).c_str());
             continue;
         }
         if ((m.msg_hdr.msg_flags & MSG_TRUNC) != 0 || len < IQNET_HDR_LEN ||
@@ -764,15 +874,17 @@ void rx_streamer::udp_gap_cs12(const uint8_t *&data, size_t &len, const uint64_t
     }
 
     // carry = head of the burst at the current decoder position, its tail is lost.
-    // lost % 24 == 0, so the new datagram starts at the same phase inside a burst:
-    // its first `skip` bytes are the tail of a burst whose head is lost.
-    const size_t c = carry.size();
-    const size_t skip = (CS12_BURST - c % CS12_BURST) % CS12_BURST;
+    // The new datagram starts at this phase inside a burst: its first `skip` bytes are the
+    // tail of a burst whose head is lost.
+    const size_t burst = wire_unit_bytes(WIRE_CS12, nch);
+    const uint64_t missing = carry.size() + lost;
+    const size_t skip = size_t((burst - missing % burst) % burst);
     carry.clear();
 
-    const uint64_t pos = uint64_t(bursts_since_sync) + (c + lost + skip) / CS12_BURST;
+    const uint64_t pos = uint64_t(bursts_since_sync) + (missing + skip) / burst;
     bursts_since_sync = uint32_t(pos % CS12_BURSTS_PER_SYNC);
-    last_counter += uint32_t(pos / CS12_BURSTS_PER_SYNC);  // sync bursts skipped
+    for (uint32_t &counter : last_counter)
+        counter += uint32_t(pos / CS12_BURSTS_PER_SYNC);  // sync bursts skipped
 
     const size_t s = std::min(skip, len);
     data += s;
@@ -785,15 +897,15 @@ int rx_streamer::udp_recv(void *const *buffs, const size_t numElems, const long 
     if (!u.started || numElems == 0)
         return 0;
 
-    uint8_t *out = (uint8_t *)buffs[0];
-    const size_t out_size = host_elem_size(format);
-    const size_t item = wire_format == WIRE_CS8 ? 2 : 4;  // raw bytes per IQ pair
-    const clk::time_point deadline =
-        clk::now() + std::chrono::microseconds(timeoutUs > 0 ? timeoutUs : 0);
+    const size_t item = wire_unit_bytes(wire_format, nch);  // one sample of every channel
+    const clk::time_point deadline = deadline_in(timeoutUs);
     size_t done = 0;
 
     for (;;)
     {
+        if (interrupted)  // stop() is waiting for this thread
+            return done != 0 ? int(done) : SOAPY_SDR_TIMEOUT;
+
         // 1. hand out what is already decoded / received
         if (wire_format == WIRE_CS12)
         {
@@ -804,13 +916,13 @@ int rx_streamer::udp_recv(void *const *buffs, const size_t numElems, const long 
                 overflow = false;
                 return SOAPY_SDR_OVERFLOW;
             }
-            done += output_iq(out + done * out_size, numElems - done);
+            done += output_iq(buffs, done, numElems - done);
         }
         else if (u.pkt_idx < u.pkts.size() && !u.pkts[u.pkt_idx].gap)
         {
             const UdpRx::Packet &p = u.pkts[u.pkt_idx];
             const size_t n = std::min(numElems - done, (p.len - u.pkt_pos) / item);
-            convert_direct(p.data + u.pkt_pos, out + done * out_size, n);
+            convert_direct(p.data + u.pkt_pos, buffs, done, n);
             done += n;
             u.pkt_pos += n * item;
             if (u.pkt_pos >= p.len)
@@ -857,8 +969,7 @@ int rx_streamer::udp_recv(void *const *buffs, const size_t numElems, const long 
         if (wire_format == WIRE_CS12)
         {
             // the iq queue is empty here
-            iq.clear();
-            iq_pos = 0;
+            clear_iq();
             if (carry.empty())
             {
                 decode_cs12(p.data, p.len);

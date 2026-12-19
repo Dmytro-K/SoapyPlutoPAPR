@@ -74,7 +74,7 @@ if(LibUSB_FOUND)
     message(STATUS "LibUSB_LIBRARIES: ${LibUSB_LIBRARIES}")
     message(STATUS "LibUSB_DEFINITIONS: ${LibUSB_DEFINITIONS}")
     list(APPEND PLUTOSDR_LIBS ${LibUSB_LIBRARIES})
-    include_directories(${LibUSB_INCLUDE_DIRS})
+    include_directories(SYSTEM ${LibUSB_INCLUDE_DIRS})
     add_definitions(-DHAS_LIBUSB1)
     #disable warnings for libusb.h
     add_compile_options($<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wno-zero-length-array>)
@@ -87,9 +87,20 @@ SOAPY_SDR_MODULE_UTIL(
     PlutoSDR_Registration.cpp
     PlutoSDR_Settings.cpp
     PlutoSDR_Streaming.cpp
+    PlutoSDR_Convert.cpp
     PlutoSDR_IqNet.cpp
+    PlutoSDR_IqNetTx.cpp
     LIBRARIES ${PLUTOSDR_LIBS}
 )
+
+########################################################################
+# tests: no hardware needed, see test/CMakeLists.txt
+########################################################################
+option(TEZUKA_BUILD_TESTS "Build the localhost tests of the streaming code" OFF)
+if(TEZUKA_BUILD_TESTS)
+    enable_testing()
+    add_subdirectory(test)
+endif()
 
 ########################################################################
 # uninstall target

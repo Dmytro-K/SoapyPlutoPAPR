@@ -1,21 +1,43 @@
 #include "SoapyPlutoSDR.hpp"
 #include <algorithm>
-#include <chrono>
+#include <cerrno>
 #include <cstdint>
 #include <cstring>
-#include <iostream>
-#include <iterator>
 #include <memory>
-#include <unistd.h>
+#include <stdexcept>
 // TODO: Need to be a power of 2 for maximum efficiency ?
 #define DEFAULT_RX_BUFFER_SIZE (1 << 16)
+
+#define MAX_BUFF_SIZE 32000000LL
+#define MAX_TOTAL_SIZE 24000000LL
+#define MAX_CNT 64
 
 static const uint8_t CS12_MAGIC[20] = {0xA1, 0x5C, 0x1E, 0xAB, 0xD2, 0xC5, 0xEF, 0x12, 0x37, 0x9A,
                                        0x4D, 0x6B, 0xE1, 0xF0, 0x8A, 0x3C, 0x56, 0x7D, 0x91, 0x24};
 
-static inline int16_t sext12(const unsigned v)
+static const char *wire_name(const WireFormat w)
 {
-    return int16_t((v ^ 0x800) - 0x800);
+    return w == WIRE_CS8 ? "CS8" : w == WIRE_CS12 ? "CS12" : "CS16";
+}
+
+StreamChannels::StreamChannels(const std::vector<size_t> &channels)
+{
+    // default to channel 0, if none were specified
+    const std::vector<size_t> list = channels.empty() ? std::vector<size_t>{0} : channels;
+    for (const size_t chan : list)
+    {
+        if (chan >= MAX_CHANNELS || (mask & (1u << chan)) != 0)
+            throw std::runtime_error("invalid channel list: use 0, 1 or both");
+        mask |= 1u << chan;
+    }
+    for (size_t chan = 0; chan < MAX_CHANNELS; chan++)
+    {
+        if ((mask & (1u << chan)) == 0)
+            continue;
+        channel[count] = chan;
+        buffer[count] = size_t(std::find(list.begin(), list.end(), chan) - list.begin());
+        count++;
+    }
 }
 
 std::vector<std::string> SoapyPlutoSDR::getStreamFormats(const int direction,
@@ -54,46 +76,34 @@ SoapySDR::ArgInfoList SoapyPlutoSDR::getStreamArgsInfo(const int direction,
     return streamArgs;
 }
 
-bool SoapyPlutoSDR::IsValidRxStreamHandle(SoapySDR::Stream *handle) const
+// A stream handle is an opaque pointer hiding either an rx_streamer or a tx_streamer.
+// The shared pointer keeps the streamer alive while a call in another thread uses it.
+std::shared_ptr<rx_streamer> SoapyPlutoSDR::find_rx_stream(SoapySDR::Stream *handle) const
 {
-    if (handle == nullptr)
-    {
-        return false;
-    }
-
-    // handle is an opaque pointer hiding either rx_stream or tx_streamer:
-    // check that the handle matches one of them, consistently with direction:
-    if (rx_stream)
-    {
-        // test if these handles really belong to us:
-        if (reinterpret_cast<rx_streamer *>(handle) == rx_stream.get())
-        {
-            return true;
-        }
-    }
-
-    return false;
+    std::lock_guard<std::mutex> lock(stream_mutex);
+    if (handle != nullptr && reinterpret_cast<rx_streamer *>(handle) == rx_stream.get())
+        return rx_stream;
+    return nullptr;
 }
 
-bool SoapyPlutoSDR::IsValidTxStreamHandle(SoapySDR::Stream *handle) const
+std::shared_ptr<tx_streamer> SoapyPlutoSDR::find_tx_stream(SoapySDR::Stream *handle) const
 {
-    if (handle == nullptr)
-    {
-        return false;
-    }
+    std::lock_guard<std::mutex> lock(stream_mutex);
+    if (handle != nullptr && reinterpret_cast<tx_streamer *>(handle) == tx_stream.get())
+        return tx_stream;
+    return nullptr;
+}
 
-    // handle is an opaque pointer hiding either rx_stream or tx_streamer:
-    // check that the handle matches one of them, consistently with direction:
-    if (tx_stream)
-    {
-        // test if these handles really belong to us:
-        if (reinterpret_cast<tx_streamer *>(handle) == tx_stream.get())
-        {
-            return true;
-        }
-    }
-
-    return false;
+// Drop the stream of one direction. Its destructor stops it, outside of stream_mutex.
+void SoapyPlutoSDR::close_streams(const int direction)
+{
+    std::shared_ptr<rx_streamer> rx;
+    std::shared_ptr<tx_streamer> tx;
+    std::lock_guard<std::mutex> lock(stream_mutex);
+    if (direction == SOAPY_SDR_RX)
+        rx.swap(rx_stream);
+    else
+        tx.swap(tx_stream);
 }
 
 SoapySDR::Stream *SoapyPlutoSDR::setupStream(const int direction, const std::string &format,
@@ -103,89 +113,71 @@ SoapySDR::Stream *SoapyPlutoSDR::setupStream(const int direction, const std::str
 
     // check the format
     plutosdrStreamFormat streamFormat;
-    if (!UseExtendedTezukaFeatures)
-    {
-        if (format == SOAPY_SDR_CF32)
-        {
-            SoapySDR_log(SOAPY_SDR_INFO, "Using format CF32.");
-            streamFormat = PLUTO_SDR_CF32;
-        }
-        else if (format == SOAPY_SDR_CS16)
-        {
-            SoapySDR_log(SOAPY_SDR_INFO, "Using format CS16.");
-            streamFormat = PLUTO_SDR_CS16;
-        }
-        else if (format == SOAPY_SDR_CS12)
-        {
-            SoapySDR_log(SOAPY_SDR_INFO, "Using format CS12.");
-            streamFormat = PLUTO_SDR_CS12;
-        }
-        else if (format == SOAPY_SDR_CS8)
-        {
-
-            SoapySDR_log(SOAPY_SDR_INFO, "Using format CS8.");
-            streamFormat = PLUTO_SDR_CS8;
-        }
-
-        else
-        {
-            throw std::runtime_error(
-                "setupStream invalid format '" + format +
-                "' -- Only CS8, CS12, CS16 and CF32 are supported by SoapyPlutoSDR module.");
-        }
-    }
+    if (format == SOAPY_SDR_CF32)
+        streamFormat = PLUTO_SDR_CF32;
+    else if (format == SOAPY_SDR_CS16)
+        streamFormat = PLUTO_SDR_CS16;
+    else if (format == SOAPY_SDR_CS12)
+        streamFormat = PLUTO_SDR_CS12;
+    else if (format == SOAPY_SDR_CS8)
+        streamFormat = PLUTO_SDR_CS8;
     else
-    {
-        if (format == SOAPY_SDR_CF32)
-        {
-            SoapySDR_log(SOAPY_SDR_INFO, "Using format CF32 Tezuka.");
-            streamFormat = PLUTO_SDR_CF32_TEZUKA;
-        }
-        else if (format == SOAPY_SDR_CS16)
-        {
-            SoapySDR_log(SOAPY_SDR_INFO, "Using format CS16 Tezuka.");
-            streamFormat = PLUTO_SDR_CS16_TEZUKA;
-        }
-        else if (format == SOAPY_SDR_CS12)
-        {
-            SoapySDR_log(SOAPY_SDR_INFO, "Using format CS12 Tezuka.");
-            streamFormat = PLUTO_SDR_CS12_TEZUKA;
-        }
-        else if (format == SOAPY_SDR_CS8)
-        {
+        throw std::runtime_error(
+            "setupStream invalid format '" + format +
+            "' -- Only CS8, CS12, CS16 and CF32 are supported by SoapyPlutoSDR module.");
+    SoapySDR_logf(SOAPY_SDR_INFO, "Using format %s.", format.c_str());
 
-            SoapySDR_log(SOAPY_SDR_INFO, "Using format CS8 Tezuka.");
-            streamFormat = PLUTO_SDR_CS8_TEZUKA;
-        }
-    }
+    const StreamChannels chans(channels);
+    const size_t available = getNumChannels(direction);
+    if (chans.channel[chans.count - 1] >= available)
+        throw std::runtime_error("setupStream: the device has " + std::to_string(available) +
+                                 " channel(s) in this direction");
+
+    // Ask the board before streaming: the answer to START is only an error code by then.
+    // A plain one-channel RX stream works with every firmware and needs no question.
+    const bool udp = direction == SOAPY_SDR_RX ? net.enabled : net.tx_enabled;
+    if (udp && direction == SOAPY_SDR_TX && !board_caps().tx)
+        throw std::runtime_error(
+            "the board firmware cannot transmit from UDP (no TX streamer in the PL); use "
+            "tezuka_tx_transport=iio");
+    if (udp && chans.mask != 1 && board_caps().channels < 2)
+        throw std::runtime_error("the board firmware streams channel 0 only over UDP");
 
     if (direction == SOAPY_SDR_RX)
     {
+        // the previous stream holds the UDP port or the IIO buffer
+        close_streams(direction);
 
-        std::lock_guard<pluto_spin_mutex> lock(rx_device_mutex);
+        {
+            std::lock_guard<std::mutex> lock(rx_device_mutex);
+            iio_channel_attr_write_bool(iio_device_find_channel(dev, "altvoltage0", true),
+                                        "powerdown", false);  // Turn ON RX LO
+        }
 
-        iio_channel_attr_write_bool(iio_device_find_channel(dev, "altvoltage0", true), "powerdown",
-                                    false);  // Turn ON RX LO
+        std::shared_ptr<rx_streamer> stream =
+            std::make_shared<rx_streamer>(rx_dev, streamFormat, wire_format, channels, args, net);
 
-        this->rx_stream = std::unique_ptr<rx_streamer>(new rx_streamer(
-            rx_dev, streamFormat, UseExtendedTezukaFeatures ? wire_format : WIRE_CS16, channels,
-            args, iqnet));
-
-        return reinterpret_cast<SoapySDR::Stream *>(this->rx_stream.get());
+        std::lock_guard<std::mutex> lock(stream_mutex);
+        rx_stream = stream;
+        return reinterpret_cast<SoapySDR::Stream *>(stream.get());
     }
 
     else if (direction == SOAPY_SDR_TX)
     {
+        close_streams(direction);
 
-        std::lock_guard<pluto_spin_mutex> lock(tx_device_mutex);
+        {
+            std::lock_guard<std::mutex> lock(tx_device_mutex);
+            iio_channel_attr_write_bool(iio_device_find_channel(dev, "altvoltage1", true),
+                                        "powerdown", false);  // Turn ON TX LO
+        }
 
-        iio_channel_attr_write_bool(iio_device_find_channel(dev, "altvoltage1", true), "powerdown",
-                                    false);  // Turn ON TX LO
+        std::shared_ptr<tx_streamer> stream =
+            std::make_shared<tx_streamer>(tx_dev, streamFormat, wire_format, channels, args, net);
 
-        this->tx_stream =
-            std::unique_ptr<tx_streamer>(new tx_streamer(tx_dev, streamFormat, channels, args));
-
-        return reinterpret_cast<SoapySDR::Stream *>(this->tx_stream.get());
+        std::lock_guard<std::mutex> lock(stream_mutex);
+        tx_stream = stream;
+        return reinterpret_cast<SoapySDR::Stream *>(stream.get());
     }
 
     return nullptr;
@@ -193,48 +185,32 @@ SoapySDR::Stream *SoapyPlutoSDR::setupStream(const int direction, const std::str
 
 void SoapyPlutoSDR::closeStream(SoapySDR::Stream *handle)
 {
-    // scope lock:
+    if (const std::shared_ptr<rx_streamer> rx = find_rx_stream(handle))
     {
-        std::lock_guard<pluto_spin_mutex> lock(rx_device_mutex);
+        rx->stop(0);
+        close_streams(SOAPY_SDR_RX);
 
-        if (IsValidRxStreamHandle(handle))
-        {
-            this->rx_stream.reset();
-
-            iio_channel_attr_write_bool(iio_device_find_channel(dev, "altvoltage0", true),
-                                        "powerdown", true);  // Turn OFF RX LO
-        }
+        std::lock_guard<std::mutex> lock(rx_device_mutex);
+        iio_channel_attr_write_bool(iio_device_find_channel(dev, "altvoltage0", true), "powerdown",
+                                    true);  // Turn OFF RX LO
     }
-
-    // scope lock :
+    else if (const std::shared_ptr<tx_streamer> tx = find_tx_stream(handle))
     {
-        std::lock_guard<pluto_spin_mutex> lock(tx_device_mutex);
+        tx->stop();
+        close_streams(SOAPY_SDR_TX);
 
-        if (IsValidTxStreamHandle(handle))
-        {
-            this->tx_stream.reset();
-
-            iio_channel_attr_write_bool(iio_device_find_channel(dev, "altvoltage1", true),
-                                        "powerdown", true);  // Turn OFF TX LO
-        }
+        std::lock_guard<std::mutex> lock(tx_device_mutex);
+        iio_channel_attr_write_bool(iio_device_find_channel(dev, "altvoltage1", true), "powerdown",
+                                    true);  // Turn OFF TX LO
     }
 }
 
 size_t SoapyPlutoSDR::getStreamMTU(SoapySDR::Stream *handle) const
 {
-    std::lock_guard<pluto_spin_mutex> lock(rx_device_mutex);
-
-    if (IsValidRxStreamHandle(handle))
-    {
-
-        return this->rx_stream->get_mtu_size();
-    }
-
-    if (IsValidTxStreamHandle(handle))
-    {
-        return 4096;
-    }
-
+    if (const std::shared_ptr<rx_streamer> rx = find_rx_stream(handle))
+        return rx->get_mtu_size();
+    if (const std::shared_ptr<tx_streamer> tx = find_tx_stream(handle))
+        return tx->get_mtu_size();
     return 0;
 }
 
@@ -244,95 +220,53 @@ int SoapyPlutoSDR::activateStream(SoapySDR::Stream *handle, const int flags,
     if (flags & ~SOAPY_SDR_END_BURST)
         return SOAPY_SDR_NOT_SUPPORTED;
 
-    std::lock_guard<pluto_spin_mutex> lock(rx_device_mutex);
-
-    if (IsValidRxStreamHandle(handle))
+    // the factor must not change between here and the stream being active
+    std::lock_guard<std::mutex> lock(rate_mutex);
+    if (const std::shared_ptr<rx_streamer> rx = find_rx_stream(handle))
     {
-        return this->rx_stream->start(flags, timeNs, numElems);
+        rx->set_decimation(pl_factor[SOAPY_SDR_RX]);
+        return rx->start(flags, timeNs, numElems);
     }
+    if (const std::shared_ptr<tx_streamer> tx = find_tx_stream(handle))
+        return tx->start(pl_factor[SOAPY_SDR_TX]);
 
-    return 0;
+    return SOAPY_SDR_STREAM_ERROR;
 }
 
 int SoapyPlutoSDR::deactivateStream(SoapySDR::Stream *handle, const int flags,
                                     const long long timeNs)
 {
-    // scope lock:
-    {
-        std::lock_guard<pluto_spin_mutex> lock(rx_device_mutex);
+    if (const std::shared_ptr<rx_streamer> rx = find_rx_stream(handle))
+        return rx->stop(flags, timeNs);
+    if (const std::shared_ptr<tx_streamer> tx = find_tx_stream(handle))
+        return tx->stop();
 
-        if (IsValidRxStreamHandle(handle))
-        {
-            return this->rx_stream->stop(flags, timeNs);
-        }
-    }
-
-    // scope lock :
-    {
-        std::lock_guard<pluto_spin_mutex> lock(tx_device_mutex);
-
-        if (IsValidTxStreamHandle(handle))
-        {
-            this->tx_stream->flush();
-            return 0;
-        }
-    }
-
-    return 0;
+    return SOAPY_SDR_STREAM_ERROR;
 }
 
 int SoapyPlutoSDR::readStream(SoapySDR::Stream *handle, void *const *buffs, const size_t numElems,
                               int &flags, long long &timeNs, const long timeoutUs)
 {
-    // the spin_mutex is especially very useful here for minimum overhead !
-    std::lock_guard<pluto_spin_mutex> lock(rx_device_mutex);
-
-    if (IsValidRxStreamHandle(handle))
-    {
-        return int(this->rx_stream->recv(buffs, numElems, flags, timeNs, timeoutUs));
-    }
-    else
-    {
-        return SOAPY_SDR_NOT_SUPPORTED;
-    }
+    if (const std::shared_ptr<rx_streamer> rx = find_rx_stream(handle))
+        return rx->recv(buffs, numElems, flags, timeNs, timeoutUs);
+    return SOAPY_SDR_NOT_SUPPORTED;
 }
 
 int SoapyPlutoSDR::writeStream(SoapySDR::Stream *handle, const void *const *buffs,
                                const size_t numElems, int &flags, const long long timeNs,
                                const long timeoutUs)
 {
-    std::lock_guard<pluto_spin_mutex> lock(tx_device_mutex);
-
-    if (IsValidTxStreamHandle(handle))
-    {
-        return this->tx_stream->send(buffs, numElems, flags, timeNs, timeoutUs);
-        ;
-    }
-    else
-    {
-        return SOAPY_SDR_NOT_SUPPORTED;
-    }
+    if (const std::shared_ptr<tx_streamer> tx = find_tx_stream(handle))
+        return tx->send(buffs, numElems, flags, timeNs, timeoutUs);
+    return SOAPY_SDR_NOT_SUPPORTED;
 }
 
-int SoapyPlutoSDR::readStreamStatus(SoapySDR::Stream *stream, size_t &chanMask, int &flags,
+int SoapyPlutoSDR::readStreamStatus(SoapySDR::Stream *handle, size_t &chanMask, int &flags,
                                     long long &timeNs, const long timeoutUs)
 {
-    /*
-     uint32_t val = 0;
-
-            iio_device_reg_read(rx_dev, 0x80000088, &val);
-            if (val & 4)
-            {
-
-                iio_device_reg_write(rx_dev, 0x80000088, val);
-                //SoapySDR_logf(SOAPY_SDR_INFO, "Rx Overflow !");
-                //return SOAPY_SDR_OVERFLOW;
-                return SOAPY_SDR_UNDERFLOW;
-                //return SOAPY_SDR_CORRUPTION;
-
-            }
-    */
-    return 0;
+    if (const std::shared_ptr<tx_streamer> tx = find_tx_stream(handle))
+        return tx->read_status(chanMask, flags, timeNs, timeoutUs);
+    return SOAPY_SDR_NOT_SUPPORTED;  // RX overflows are reported by readStream()
 }
 
 void rx_streamer::set_buffer_size_by_samplerate(const size_t samplerate)
@@ -340,24 +274,19 @@ void rx_streamer::set_buffer_size_by_samplerate(const size_t samplerate)
     if (udp)
         return;  // no IIO buffer on the host side, MTU is fixed by the datagram batch
 
-#define MAX_BUFF_SIZE 32000000LL
-#define MAX_TOTAL_SIZE 24000000LL
-#define MAX_CNT 64
-
     size_t blockSize = samplerate / 8LL;
-    blockSize = (blockSize >> 12) << 12;
+    blockSize = std::max<size_t>((blockSize >> 12) << 12, 4096);
     if (blockSize > MAX_BUFF_SIZE)
         blockSize = MAX_BUFF_SIZE;
     size_t kernel_buffer_cnt = MAX_TOTAL_SIZE / (blockSize);
     if (kernel_buffer_cnt > MAX_CNT)
         kernel_buffer_cnt = MAX_CNT;
 
-    blockSize = blockSize / 4;
+    blockSize = blockSize / (4 * nch);
     this->set_buffer_size(blockSize, kernel_buffer_cnt);
 
-    // this->set_buffer_size(rounded_nb_samples_per_call);
-    SoapySDR_logf(SOAPY_SDR_INFO, "Auto setting Buffer Size: %lu with %d kernel ",
-                  (unsigned long)blockSize, kernel_buffer_cnt);
+    SoapySDR_logf(SOAPY_SDR_INFO, "Auto setting Buffer Size: %lu with %lu kernel ",
+                  (unsigned long)blockSize, (unsigned long)kernel_buffer_cnt);
 
     // Recompute MTU from buffer size change.
     // We always set MTU size = Buffer Size.
@@ -379,7 +308,8 @@ rx_streamer::rx_streamer(const iio_device *_dev, const plutosdrStreamFormat _for
                          const WireFormat _wire_format, const std::vector<size_t> &channels,
                          const SoapySDR::Kwargs &args, const IqNetConfig &net)
     : dev(_dev), buffer_size(DEFAULT_RX_BUFFER_SIZE), buf(nullptr), format(_format),
-      wire_format(_wire_format), mtu_size(DEFAULT_RX_BUFFER_SIZE)
+      wire_format(_wire_format), chans(channels), nch(chans.count), chan_mask(chans.mask),
+      mtu_size(DEFAULT_RX_BUFFER_SIZE)
 
 {
     if (dev == nullptr)
@@ -391,26 +321,21 @@ rx_streamer::rx_streamer(const iio_device *_dev, const plutosdrStreamFormat _for
     for (i = 0; i < nb_channels; i++)
         iio_channel_disable(iio_device_get_channel(dev, i));
 
-    // default to channel 0, if none were specified
-    const std::vector<size_t> &channelIDs = channels.empty() ? std::vector<size_t>{0} : channels;
-
-    // Tezuka PL selects the packing from the I/Q enable bits of each RX channel:
+    // the PL selects the packing from the I/Q enable bits of each RX channel:
     // I+Q -> CS16, I only -> CS8, Q only -> CS12
     const bool enable_i = wire_format != WIRE_CS12;
     const bool enable_q = wire_format != WIRE_CS8;
-    const char *wire_name = wire_format == WIRE_CS8    ? "CS8"
-                            : wire_format == WIRE_CS12 ? "CS12"
-                                                       : "CS16";
-    SoapySDR_logf(SOAPY_SDR_INFO, "RX wire format: %s", wire_name);
+    SoapySDR_logf(SOAPY_SDR_INFO, "RX wire format: %s, channel mask %u", wire_name(wire_format),
+                  chan_mask);
 
-    for (const size_t chan : channelIDs)
+    for (size_t c = 0; c < nch; c++)
     {
         for (unsigned int k = 0; k < 2; k++)
         {
             if ((k == 0 && !enable_i) || (k == 1 && !enable_q))
                 continue;
 
-            const std::string name = "voltage" + std::to_string(chan * 2 + k);
+            const std::string name = "voltage" + std::to_string(chans.channel[c] * 2 + k);
             struct iio_channel *chn = iio_device_find_channel(dev, name.c_str(), false);
             if (chn == nullptr)
             {
@@ -444,7 +369,7 @@ rx_streamer::rx_streamer(const iio_device *_dev, const plutosdrStreamFormat _for
     else
     {
 
-        long long samplerate;
+        long long samplerate = 0;
 
         iio_channel_attr_read_longlong(iio_device_find_channel(dev, "voltage0", false),
                                        "sampling_frequency", &samplerate);
@@ -455,14 +380,7 @@ rx_streamer::rx_streamer(const iio_device *_dev, const plutosdrStreamFormat _for
 
 rx_streamer::~rx_streamer()
 {
-    if (udp)
-        udp_stop();
-
-    if (buf)
-    {
-        iio_buffer_cancel(buf);
-        iio_buffer_destroy(buf);
-    }
+    stop(0);
 
     for (unsigned int i = 0; i < channel_list.size(); ++i)
     {
@@ -470,95 +388,88 @@ rx_streamer::~rx_streamer()
     }
 }
 
-void rx_streamer::decode_cs12_burst(const uint8_t *b)
+bool rx_streamer::is_sync_burst(const uint8_t *b) const
 {
-    // 6 cycles of [I lo][I hi][Q lo][Q hi] -> two 12-byte MSB-first bit streams
-    uint8_t is[12], qs[12];
-    for (int k = 0; k < 6; k++)
-    {
-        is[2 * k] = b[4 * k];
-        is[2 * k + 1] = b[4 * k + 1];
-        qs[2 * k] = b[4 * k + 2];
-        qs[2 * k + 1] = b[4 * k + 3];
-    }
-    // every 3 bytes hold two 12-bit samples
-    for (int j = 0; j < 4; j++)
-    {
-        const uint8_t *x = is + 3 * j;
-        const uint8_t *y = qs + 3 * j;
-        iq.push_back(sext12((x[0] << 4) | (x[1] >> 4)));
-        iq.push_back(sext12((y[0] << 4) | (y[1] >> 4)));
-        iq.push_back(sext12(((x[1] & 0xF) << 8) | x[2]));
-        iq.push_back(sext12(((y[1] & 0xF) << 8) | y[2]));
-    }
+    // the sync burst replaces the same burst of every channel
+    for (size_t ch = 0; ch < nch; ch++)
+        for (size_t k = 0; k < sizeof(CS12_MAGIC); k += 4)
+            if (memcmp(b + k * nch + 4 * ch, CS12_MAGIC + k, 4) != 0)
+                return false;
+    return true;
 }
 
 void rx_streamer::decode_cs12(const uint8_t *d, const size_t len)
 {
+    const size_t burst = wire_unit_bytes(WIRE_CS12, nch);
+    const size_t counter_pos = sizeof(CS12_MAGIC) * nch;
     size_t p = 0;
     while (true)
     {
         if (!synced)
         {
-            const uint8_t *m =
-                std::search(d + p, d + len, std::begin(CS12_MAGIC), std::end(CS12_MAGIC));
-            if (m == d + len)
+            while (p + burst <= len && !is_sync_burst(d + p))
+                p++;
+            if (p + burst > len)
             {
-                // magic may straddle the refill boundary
-                carry.assign(d + std::max(p, len - std::min(len, CS12_BURST - 1)), d + len);
+                // a sync burst may straddle the refill boundary
+                carry.assign(d + p, d + len);
                 return;
             }
-            const size_t mp = m - d;
-            if (mp + CS12_BURST > len)
-            {
-                carry.assign(m, d + len);  // counter not in this refill yet
-                return;
-            }
-            memcpy(&last_counter, d + mp + 20, sizeof(last_counter));
-            p = mp + CS12_BURST;
+            for (size_t ch = 0; ch < nch; ch++)
+                last_counter[ch] = iqnet::get_le32(d + p + counter_pos + 4 * ch);
+            p += burst;
             bursts_since_sync = 0;
             synced = true;
             continue;
         }
 
-        if (len - p < CS12_BURST)
+        const size_t available = (len - p) / burst;
+        if (available == 0)
         {
             carry.assign(d + p, d + len);
             return;
         }
 
-        const uint8_t *b = d + p;
-        if (bursts_since_sync == CS12_BURSTS_PER_SYNC - 1)
+        const size_t data_bursts = CS12_BURSTS_PER_SYNC - 1 - bursts_since_sync;
+        if (data_bursts == 0)
         {
-            if (memcmp(b, CS12_MAGIC, sizeof(CS12_MAGIC)) != 0)
+            const uint8_t *b = d + p;
+            if (!is_sync_burst(b))
             {
                 // alignment lost (e.g. DMA overflow): rescan from here
                 synced = false;
                 overflow = true;
                 continue;
             }
-            uint32_t counter;
-            memcpy(&counter, b + 20, sizeof(counter));
-            if (counter != last_counter + 1)
-                overflow = true;
-            last_counter = counter;
+            for (size_t ch = 0; ch < nch; ch++)
+            {
+                const uint32_t counter = iqnet::get_le32(b + counter_pos + 4 * ch);
+                if (counter != last_counter[ch] + 1)
+                    overflow = true;
+                last_counter[ch] = counter;
+            }
             bursts_since_sync = 0;
+            p += burst;
+            continue;
         }
-        else
+
+        const size_t n = std::min(available, data_bursts);
+        for (size_t ch = 0; ch < nch; ch++)
         {
-            decode_cs12_burst(b);
-            bursts_since_sync++;
+            const size_t old = iq[ch].size();
+            iq[ch].resize(old + n * 2 * CS12_BURST_SAMPLES);
+            rx_unpack(WIRE_CS12, d + p, nch, ch, iq[ch].data() + old, n * CS12_BURST_SAMPLES);
         }
-        p += CS12_BURST;
+        bursts_since_sync += uint32_t(n);
+        p += n * burst;
     }
 }
 
-size_t rx_streamer::recv_cs12(void *const *buffs, const size_t numElems)
+int rx_streamer::recv_cs12(void *const *buffs, const size_t numElems)
 {
-    while (iq_pos * 2 >= iq.size())
+    while (iq_pos * 2 >= iq[0].size())
     {
-        iq.clear();
-        iq_pos = 0;
+        clear_iq();
         if (!buf)
             return 0;
 
@@ -579,287 +490,94 @@ size_t rx_streamer::recv_cs12(void *const *buffs, const size_t numElems)
         return SOAPY_SDR_OVERFLOW;  // decoded data stays queued for the next call
     }
 
-    return output_iq(buffs[0], numElems);
+    return int(output_iq(buffs, 0, numElems));
 }
 
-// copy up to numElems decoded CS12 IQ pairs from the iq queue to dst (host format)
-size_t rx_streamer::output_iq(void *dst, const size_t numElems)
+// copy up to numElems decoded CS12 IQ pairs from the iq queues to element `offset` of buffs
+size_t rx_streamer::output_iq(void *const *buffs, const size_t offset, const size_t numElems)
 {
-    const size_t n = std::min(numElems, iq.size() / 2 - iq_pos);
-    const int16_t *s = iq.data() + iq_pos * 2;
-
-    switch (format)
-    {
-        case PLUTO_SDR_CF32:
-        case PLUTO_SDR_CF32_TEZUKA: {
-            float *out = (float *)dst;
-            for (size_t k = 0; k < n * 2; k++)
-                out[k] = float(s[k]) / 2048.0f;
-            break;
-        }
-        case PLUTO_SDR_CS16:
-        case PLUTO_SDR_CS16_TEZUKA:
-            ::memcpy(dst, s, n * 2 * sizeof(int16_t));
-            break;
-        case PLUTO_SDR_CS8:
-        case PLUTO_SDR_CS8_TEZUKA: {
-            int8_t *out = (int8_t *)dst;
-            for (size_t k = 0; k < n * 2; k++)
-                out[k] = int8_t(s[k] >> 4);
-            break;
-        }
-        case PLUTO_SDR_CS12:
-        case PLUTO_SDR_CS12_TEZUKA: {
-            uint8_t *out = (uint8_t *)dst;
-            for (size_t k = 0; k < n; k++)
-            {
-                const int16_t i = s[2 * k];
-                const int16_t q = s[2 * k + 1];
-                *out++ = uint8_t(i);
-                *out++ = uint8_t((q << 4) | ((i >> 8) & 0x0f));
-                *out++ = uint8_t(q >> 4);
-            }
-            break;
-        }
-    }
-
+    const size_t n = std::min(numElems, iq[0].size() / 2 - iq_pos);
+    if (n == 0)
+        return 0;
+    for (size_t ch = 0; ch < nch; ch++)
+        rx_to_host(format, iq[ch].data() + iq_pos * 2,
+                   (uint8_t *)buffs[chans.buffer[ch]] + offset * host_elem_size(format), n);
     iq_pos += n;
     return n;
 }
 
-// Convert `items` raw wire items at src to the host format at dst.
-// Wire CS16 (I+Q enabled, plain formats): int16 I, int16 Q, 12 bit LSB aligned.
-// Wire CS8 (I only, *_TEZUKA formats): int8 I, int8 Q.
-void rx_streamer::convert_direct(const uint8_t *src, void *dst, const size_t items)
+void rx_streamer::convert_direct(const uint8_t *src, void *const *buffs, const size_t offset,
+                                 const size_t items)
 {
-    // optimize for single RX, 2 channel (I/Q), same endianess direct copy
-    // note that RX is 12 bits LSB aligned, i.e. fullscale 2048
-    int16_t const *src_ptr = (const int16_t *)src;
+    void *dst[MAX_CHANNELS] = {nullptr, nullptr};
+    for (size_t ch = 0; ch < nch; ch++)
+        dst[ch] = (uint8_t *)buffs[chans.buffer[ch]] + offset * host_elem_size(format);
+    rx_convert(wire_format, format, src, nch, dst, items);
+}
 
-    if (format == PLUTO_SDR_CS16)
-    {
-
-        ::memcpy(dst, src_ptr, 2 * sizeof(int16_t) * items);
-    }
-    else if (format == PLUTO_SDR_CF32)
-    {
-
-        float *dst_cf32 = (float *)dst;
-
-        for (size_t index = 0; index < items * 2; ++index)
-        {
-            *dst_cf32 = float(*src_ptr) / 2048.0f;
-            src_ptr++;
-            dst_cf32++;
-        }
-    }
-    else if (format == PLUTO_SDR_CS12)
-    {
-
-        int8_t *dst_cs12 = (int8_t *)dst;
-
-        for (size_t index = 0; index < items; ++index)
-        {
-            int16_t i = *src_ptr++;
-            int16_t q = *src_ptr++;
-            // produce 24 bit (iiqIQQ), note the input is LSB aligned, scale=2048
-            // note: byte0 = i[7:0]; byte1 = {q[3:0], i[11:8]}; byte2 = q[11:4];
-            *dst_cs12++ = uint8_t(i);
-            *dst_cs12++ = uint8_t((q << 4) | ((i >> 8) & 0x0f));
-            *dst_cs12++ = uint8_t(q >> 4);
-        }
-    }
-    else if (format == PLUTO_SDR_CS8)
-    {
-
-        int8_t *dst_cs8 = (int8_t *)dst;
-
-        for (size_t index = 0; index < items * 2; index++)
-        {
-            *dst_cs8 = int8_t(*src_ptr >> 4);
-            src_ptr++;
-            dst_cs8++;
-        }
-    }
-    else if (format == PLUTO_SDR_CS16_TEZUKA)
-    {
-
-        int16_t *dst_cs16 = (int16_t *)dst;
-        int8_t const *src_ptr_i8 = (const int8_t *)src;
-        for (size_t index = 0; index < items * 2; ++index)
-        {
-            *dst_cs16 = int16_t(*(src_ptr_i8)) << 8;
-
-            src_ptr_i8++;
-            dst_cs16++;
-        }
-    }
-    else if (format == PLUTO_SDR_CF32_TEZUKA)
-    {
-
-        float *dst_cf32 = (float *)dst;
-        int8_t const *src_ptr_i8 = (const int8_t *)src;
-        for (size_t index = 0; index < items * 2; ++index)
-        {
-            *dst_cf32 = float(*(src_ptr_i8)) / 128.0f;
-
-            src_ptr_i8++;
-            dst_cf32++;
-        }
-    }
-    else if (format == PLUTO_SDR_CS12_TEZUKA)
-    {
-        // wire CS8: one item is int8 I, int8 Q (2 bytes). Scale to 12 bits.
-        uint8_t *dst_cs12 = (uint8_t *)dst;
-        int8_t const *src_ptr_i8 = (const int8_t *)src;
-
-        for (size_t index = 0; index < items; ++index)
-        {
-            const int16_t i = int16_t(*src_ptr_i8++ * 16);
-            const int16_t q = int16_t(*src_ptr_i8++ * 16);
-            // note: byte0 = i[7:0]; byte1 = {q[3:0], i[11:8]}; byte2 = q[11:4];
-            *dst_cs12++ = uint8_t(i);
-            *dst_cs12++ = uint8_t((q << 4) | ((i >> 8) & 0x0f));
-            *dst_cs12++ = uint8_t(q >> 4);
-        }
-    }
-    else if (format == PLUTO_SDR_CS8_TEZUKA)
-    {
-        ::memcpy(dst, src_ptr, 2 * sizeof(int8_t) * items);
-    }
+void rx_streamer::clear_iq()
+{
+    for (std::vector<int16_t> &v : iq)
+        v.clear();
+    iq_pos = 0;
 }
 
 void rx_streamer::reset_cs12()
 {
-    iq.clear();
-    iq_pos = 0;
+    clear_iq();
     carry.clear();
     synced = false;
     bursts_since_sync = 0;
     overflow = false;
 }
 
-size_t rx_streamer::recv(void *const *buffs, const size_t numElems, int &flags, long long &timeNs,
-                         const long timeoutUs)
+int rx_streamer::recv(void *const *buffs, const size_t numElems, int &flags, long long &timeNs,
+                      const long timeoutUs)
 {
+    std::lock_guard<std::mutex> lock(io_mutex);
+
     if (udp)
-        return size_t(udp_recv(buffs, numElems, timeoutUs));
+        return udp_recv(buffs, numElems, timeoutUs);
 
     if (wire_format == WIRE_CS12)
-    {
         return recv_cs12(buffs, numElems);
-    }
 
-    //
-    if (items_in_buffer <= 0)
+    if (!buf)
+        return 0;
+
+    const size_t item = wire_unit_bytes(wire_format, nch);
+    if (items_in_buffer == 0)
     {
-
-        // auto before =
-        // std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::high_resolution_clock::now().time_since_epoch()).count();
-
-        if (!buf)
-        {
-            return 0;
-        }
-
         ssize_t ret = iio_buffer_refill(buf);
-
-        // auto after =
-        // std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::high_resolution_clock::now().time_since_epoch()).count();
-
         if (ret < 0)
             return SOAPY_SDR_TIMEOUT;
 
-        items_in_buffer = (unsigned long)ret / iio_buffer_step(buf);
-
-        // SoapySDR_logf(SOAPY_SDR_INFO, "iio_buffer_refill took %d ms to refill %d items",
-        // (int)(after - before), items_in_buffer);
-
+        items_in_buffer = size_t(ret) / item;
         byte_offset = 0;
     }
 
-    size_t items = std::min(items_in_buffer, numElems);
-
-    ptrdiff_t buf_step = iio_buffer_step(buf);
-
-    if (direct_copy)
-    {
-        convert_direct((const uint8_t *)iio_buffer_start(buf) + byte_offset, buffs[0], items);
-    }
-    else
-    {
-        int16_t conv = 0, *conv_ptr = &conv;
-
-        for (unsigned int i = 0; i < channel_list.size(); i++)
-        {
-            iio_channel *chn = channel_list[i];
-            unsigned int index = i / 2;
-
-            uint8_t *src = (uint8_t *)iio_buffer_first(buf, chn) + byte_offset;
-
-            if (format == PLUTO_SDR_CS16)
-            {
-
-                int16_t *dst_cs16 = (int16_t *)buffs[index];
-
-                for (size_t j = 0; j < items; ++j)
-                {
-                    iio_channel_convert(chn, conv_ptr, src);
-                    src += buf_step;
-                    dst_cs16[j * 2 + i] = conv;
-                }
-            }
-            else if (format == PLUTO_SDR_CF32)
-            {
-
-                float *dst_cf32 = (float *)buffs[index];
-
-                for (size_t j = 0; j < items; ++j)
-                {
-                    iio_channel_convert(chn, conv_ptr, src);
-                    src += buf_step;
-                    dst_cf32[j * 2 + i] = float(conv) / 2048.0f;
-                }
-            }
-            else if (format == PLUTO_SDR_CS8)
-            {
-
-                int8_t *dst_cs8 = (int8_t *)buffs[index];
-
-                for (size_t j = 0; j < items; ++j)
-                {
-                    iio_channel_convert(chn, conv_ptr, src);
-                    src += buf_step;
-                    dst_cs8[j * 2 + i] = int8_t(conv >> 4);
-                }
-            }
-            else if (format == PLUTO_SDR_CS8_TEZUKA)
-            {
-                int8_t *dst_cs8 = (int8_t *)buffs[index];
-
-                for (size_t j = 0; j < items; ++j)
-                {
-                    iio_channel_convert(chn, conv_ptr, src);
-                    src += buf_step;
-                    dst_cs8[j + i] = int8_t(conv);
-                }
-            }
-        }
-    }
-
+    const size_t items = std::min(items_in_buffer, numElems);
+    convert_direct((const uint8_t *)iio_buffer_start(buf) + byte_offset, buffs, 0, items);
     items_in_buffer -= items;
-    byte_offset += items * iio_buffer_step(buf);
+    byte_offset += items * item;
 
-    return (items);
+    return int(items);
 }
 
 int rx_streamer::start(const int flags, const long long timeNs, const size_t numElems)
 {
-    // force proper stop before
-    stop(flags, timeNs);
+    std::lock_guard<std::mutex> control(control_mutex);
 
+    // force proper stop before
+    stop_locked();
+
+    std::lock_guard<std::mutex> lock(io_mutex);
     if (udp)
-        return udp_start();
+    {
+        const int r = udp_start();
+        active = r == 0;
+        return r;
+    }
 
     // re-create buffer
     buf = iio_device_create_buffer(dev, buffer_size, false);
@@ -869,25 +587,33 @@ int rx_streamer::start(const int flags, const long long timeNs, const size_t num
         SoapySDR_logf(SOAPY_SDR_ERROR, "Unable to create buffer!");
         throw std::runtime_error("Unable to create buffer!\n");
     }
-
-    direct_copy = has_direct_copy();
-
-    SoapySDR_logf(SOAPY_SDR_INFO, "Has direct RX copy: %d", (int)direct_copy);
+    active = true;
 
     return 0;
 }
 
 int rx_streamer::stop(const int flags, const long long timeNs)
 {
-    if (udp)
-        udp_stop();
+    std::lock_guard<std::mutex> control(control_mutex);
+    stop_locked();
+    return 0;
+}
 
-    // cancel first
+// control_mutex is held. recv() may be blocked in another thread: get it out first.
+void rx_streamer::stop_locked()
+{
+    interrupted = true;
+    if (udp)
+        udp_interrupt();
     if (buf)
-    {
         iio_buffer_cancel(buf);
+
+    std::lock_guard<std::mutex> lock(io_mutex);
+    if (udp)
+    {
+        udp_stop();
+        udp_resume();
     }
-    // then destroy
     if (buf)
     {
         iio_buffer_destroy(buf);
@@ -896,38 +622,30 @@ int rx_streamer::stop(const int flags, const long long timeNs)
 
     items_in_buffer = 0;
     byte_offset = 0;
-
     reset_cs12();
-
-    return 0;
+    interrupted = false;
+    active = false;
 }
 
 void rx_streamer::set_buffer_size(const size_t _buffer_size, const size_t num_kernel)
 {
+    std::lock_guard<std::mutex> control(control_mutex);
 
     if (!buf || this->buffer_size != _buffer_size)
     {
-        // cancel first
-        if (buf)
-        {
-            iio_buffer_cancel(buf);
-        }
-        // then destroy
-        if (buf)
-        {
-            iio_buffer_destroy(buf);
-        }
+        // a stream that runs keeps running on the new buffer
+        const bool was_active = active;
+        stop_locked();
 
-        items_in_buffer = 0;
-        byte_offset = 0;
-
-        iio_device_set_kernel_buffers_count(dev, num_kernel);
+        std::lock_guard<std::mutex> lock(io_mutex);
+        iio_device_set_kernel_buffers_count(dev, (unsigned int)num_kernel);
         buf = iio_device_create_buffer(dev, _buffer_size, false);
         if (!buf)
         {
             SoapySDR_logf(SOAPY_SDR_ERROR, "Unable to create buffer!");
             throw std::runtime_error("Unable to create buffer!\n");
         }
+        active = was_active;
     }
 
     this->buffer_size = _buffer_size;
@@ -935,33 +653,15 @@ void rx_streamer::set_buffer_size(const size_t _buffer_size, const size_t num_ke
 
 size_t rx_streamer::get_mtu_size()
 {
+    if (udp)
+        return udp_mtu();
     return this->mtu_size;
 }
 
-// return wether can we optimize for single RX, 2 channel (I/Q), same endianess direct copy
-bool rx_streamer::has_direct_copy()
-{
-    return true;                   // Fixme
-    if (channel_list.size() != 2)  // one RX with I + Q
-        return false;
-
-    ptrdiff_t buf_step = iio_buffer_step(buf);
-
-    if (buf_step != 2 * sizeof(int16_t))
-        return false;
-
-    if (iio_buffer_start(buf) != iio_buffer_first(buf, channel_list[0]))
-        return false;
-
-    int16_t test_dst, test_src = 0x1234;
-    iio_channel_convert(channel_list[0], &test_dst, (const void *)&test_src);
-
-    return test_src == test_dst;
-}
-
 tx_streamer::tx_streamer(const iio_device *_dev, const plutosdrStreamFormat _format,
-                         const std::vector<size_t> &channels, const SoapySDR::Kwargs &args)
-    : dev(_dev), format(_format), buf(nullptr)
+                         const WireFormat wire_format, const std::vector<size_t> &channels,
+                         const SoapySDR::Kwargs &args, const IqNetConfig &net)
+    : dev(_dev), format(_format), chans(channels), nch(chans.count), buf(nullptr)
 {
 
     if (dev == nullptr)
@@ -970,68 +670,60 @@ tx_streamer::tx_streamer(const iio_device *_dev, const plutosdrStreamFormat _for
         throw std::runtime_error("cf-ad9361-dds-core-lpc not found!");
     }
 
+    if (net.tx_enabled)
+    {
+        // the board's iqnet service owns the IIO buffer: do not create one here
+        udp.reset(new iqnet::UdpTx(net, format, wire_format, chans.mask));
+        SoapySDR_logf(SOAPY_SDR_INFO, "TX wire format: %s, channel mask %u",
+                      wire_name(wire_format), chans.mask);
+        return;
+    }
+
     unsigned int nb_channels = iio_device_get_channels_count(dev), i;
     for (i = 0; i < nb_channels; i++)
         iio_channel_disable(iio_device_get_channel(dev, i));
 
-    // default to channel 0, if none were specified
-    const std::vector<size_t> &channelIDs = channels.empty() ? std::vector<size_t>{0} : channels;
-
-    for (i = 0; i < channelIDs.size() * 2; i++)
+    for (size_t c = 0; c < nch; c++)
     {
-        iio_channel *chn = iio_device_get_channel(dev, i);
-        iio_channel_enable(chn);
-        if ((i == 1) && (format >= PLUTO_SDR_CF32_TEZUKA))
+        for (size_t k = 0; k < 2; k++)
         {
-            fprintf(stderr, "Tezuka TX CS8 output\n");
-            iio_channel_disable(chn);
+            const std::string name = "voltage" + std::to_string(chans.channel[c] * 2 + k);
+            struct iio_channel *chn = iio_device_find_channel(dev, name.c_str(), true);
+            if (chn == nullptr)
+            {
+                SoapySDR_logf(SOAPY_SDR_ERROR, "TX channel %s not found!", name.c_str());
+                throw std::runtime_error("TX channel " + name + " not found!");
+            }
+            iio_channel_enable(chn);
+            channel_list.push_back(chn);
         }
-
-        channel_list.push_back(chn);
     }
 
+    size_t bufferLength = 0;
     if (args.count("bufflen") != 0)
     {
-
         try
         {
-
-            size_t bufferLength = std::stoi(args.at("bufflen"));
-            fprintf(stderr, "Tx buflen %d\n", bufferLength);
-            if (bufferLength > 0)
-                this->set_buffer_size(bufferLength, 8);
+            bufferLength = size_t(std::max(0, std::stoi(args.at("bufflen"))));
         }
         catch (const std::invalid_argument &)
         {
         }
     }
+    if (bufferLength > 0)
+    {
+        create_buffer(bufferLength, 8);
+    }
     else
     {
-
-        long long samplerate;
-
-        iio_channel_attr_read_longlong(iio_device_find_channel(dev, "voltage0", true),
-                                       "sampling_frequency", &samplerate);
-        fprintf(stderr, "Tx SampleRate %d\n", samplerate);
-        this->set_buffer_size_by_samplerate(samplerate);
+        const size_t block = 1024 * 1280;  // bytes
+        create_buffer(block / (4 * nch), MAX_TOTAL_SIZE / block);
     }
-
-    // buf_size = 4096;
-    // items_in_buf = 0;
-    /*
-    buf = iio_device_create_buffer(dev, buffer_size, false);
-    if (!buf) {
-        SoapySDR_logf(SOAPY_SDR_ERROR, "Unable to create buffer!");
-        throw std::runtime_error("Unable to create buffer!");
-    }
-    */
-    direct_copy = has_direct_copy();
-
-    SoapySDR_logf(SOAPY_SDR_INFO, "Has direct TX copy: %d", (int)direct_copy);
 }
 
 tx_streamer::~tx_streamer()
 {
+    udp.reset();
 
     if (buf)
     {
@@ -1042,206 +734,108 @@ tx_streamer::~tx_streamer()
         iio_channel_disable(channel_list[i]);
 }
 
+int tx_streamer::start(const unsigned interp)
+{
+    if (udp)
+        return udp->start(interp);
+    active = true;
+    return 0;
+}
+
+int tx_streamer::stop()
+{
+    if (udp)
+    {
+        udp->stop(true);
+        return 0;
+    }
+
+    std::lock_guard<std::mutex> lock(io_mutex);
+    active = false;
+    return std::min(send_buf(), 0);
+}
+
+bool tx_streamer::is_active() const
+{
+    return udp ? udp->is_started() : bool(active);
+}
+
 int tx_streamer::send(const void *const *buffs, const size_t numElems, int &flags,
                       const long long timeNs, const long timeoutUs)
 
 {
-    if (!buf)
-    {
-        fprintf(stderr, "erro buf\n");
-        return 0;
-    }
-    // fprintf(stderr,"Num elets cs16 tezuka %d\n",numElems);
-    size_t items = std::min(buffer_size - items_in_buffer, numElems);
-    // size_t items = numElems;
-    int16_t src = 0;
-    int16_t const *src_ptr = &src;
+    const bool end_burst = (flags & SOAPY_SDR_END_BURST) != 0;
+    const void *src[MAX_CHANNELS] = {nullptr, nullptr};
+    if (numElems != 0)
+        for (size_t ch = 0; ch < nch; ch++)
+            src[ch] = buffs[chans.buffer[ch]];
 
-    if (format == PLUTO_SDR_CS16)
-    {
-        int16_t *dst_ptr = (int16_t *)iio_buffer_start(buf) + items_in_buffer * 2;
+    if (udp)
+        return udp->send(src, numElems, end_burst, timeoutUs);
 
-        int16_t *samples_cs16 = (int16_t *)buffs[0];
-
-        for (size_t j = 0; j < items; j++)
-        {
-
-            dst_ptr[j] = (samples_cs16[j * 2]);
-            dst_ptr[j + 1] = (samples_cs16[j * 2 + 1]);
-            // dst_ptr[j]=((samples_cs16[j*2])>>8)|((samples_cs16[j*2])&0xFF)<<8;
-            // dst_ptr[j+1]=((samples_cs16[j*2+1])>>8)|((samples_cs16[j*2+1])&0xFF)<<8;
-        }
-    }
-
-    if (format == PLUTO_SDR_CS16_TEZUKA)
-    {
-        // fprintf(stderr,"Num elets cs16 tezuka %d\n",numElems);
-
-        int8_t *dst_ptr = (int8_t *)iio_buffer_start(buf) + items_in_buffer * 2;
-        // dst_ptr+=numElems*2;
-        int16_t *samples_cs16 = (int16_t *)buffs[0];
-
-        for (size_t j = 0; j < items; j++)
-        {
-
-            // dst_ptr[j]=(samples_cs16[j*2])>>8;
-            // dst_ptr[j+1]=(samples_cs16[j*2+1])>>8;
-
-            dst_ptr[j] = (samples_cs16[j * 2]) >> 8;
-            dst_ptr[j + 1] = (samples_cs16[j * 2 + 1]) >> 8;
-        }
-    }
-
+    std::lock_guard<std::mutex> lock(io_mutex);
+    const size_t items = std::min(buffer_size - items_in_buffer, numElems);
+    if (items != 0)
+        tx_convert_cs16(format, src, nch,
+                        (uint8_t *)iio_buffer_start(buf) + items_in_buffer * 4 * nch, items);
     items_in_buffer += items;
 
-    if (items_in_buffer == buffer_size)
+    if (items_in_buffer == buffer_size || (end_burst && items == numElems))
     {
-        // int nbbyte= iio_buffer_push_partial(buf,items_in_buffer);
-        // fprintf(stderr,"Push Num numelement %d/%d\n",items_in_buffer,buffer_size);
-
-        int nbbyte = iio_buffer_push(buf);
-        // fprintf(stderr,"Num writtend %d\n",nbbyte);
-
-        items_in_buffer = 0;
-        if (items != numElems)
-            fprintf(stderr, "Buffer is not aligned\n");
+        const int ret = send_buf();
+        if (ret < 0)
+            return ret;
     }
 
-    return items;
+    return int(items);
 }
 
-int tx_streamer::flush()
-{
-    return send_buf();
-}
-
+// Push what the buffer holds, the rest of it as zeros. Returns 0 or a SOAPY_SDR_* error.
 int tx_streamer::send_buf()
 {
-    if (!buf)
-    {
+    if (!buf || items_in_buffer == 0)
         return 0;
-    }
 
-    if (items_in_buffer > 0)
+    const size_t used = items_in_buffer * 4 * nch;
+    memset((uint8_t *)iio_buffer_start(buf) + used, 0, buffer_size * 4 * nch - used);
+
+    const ssize_t ret = iio_buffer_push(buf);
+    items_in_buffer = 0;
+    if (ret < 0)
     {
-        fprintf(stderr, "items_in_buffer %d\n", items_in_buffer);
-        if (items_in_buffer < buffer_size)
-        {
-            ptrdiff_t buf_step = iio_buffer_step(buf);
-            uint8_t *buf_ptr = (uint8_t *)iio_buffer_start(buf) + items_in_buffer * buf_step;
-            uint8_t *buf_end = (uint8_t *)iio_buffer_end(buf);
-
-            memset(buf_ptr, 0, buf_end - buf_ptr);
-        }
-
-        ssize_t ret = iio_buffer_push(buf);
-        items_in_buffer = 0;
-
-        if (ret < 0)
-        {
-            return ret;
-        }
-
-        return int(ret / iio_buffer_step(buf));
+        SoapySDR_logf(SOAPY_SDR_ERROR, "TX buffer push: %s", strerror(int(-ret)));
+        return ret == -ETIMEDOUT ? SOAPY_SDR_TIMEOUT : SOAPY_SDR_STREAM_ERROR;
     }
-
     return 0;
 }
 
-// return wether can we optimize for single TX, 2 channel (I/Q), same endianess direct copy
-bool tx_streamer::has_direct_copy()
+int tx_streamer::read_status(size_t &chanMask, int &flags, long long &timeNs, const long timeoutUs)
 {
-
-    return true;
-    /*
-    if (channel_list.size() != 2) // one TX with I/Q
-        return false;
-
-    ptrdiff_t buf_step = iio_buffer_step(buf);
-
-    if (buf_step != 2 * sizeof(int16_t))
-        return false;
-
-    if (iio_buffer_start(buf) != iio_buffer_first(buf, channel_list[0]))
-        return false;
-
-    int16_t test_dst, test_src = 0x1234;
-    iio_channel_convert_inverse(channel_list[0], &test_dst, (const void *)&test_src);
-
-    return test_src == test_dst;
-    */
+    if (!udp)
+        return SOAPY_SDR_NOT_SUPPORTED;
+    flags = 0;
+    timeNs = 0;
+    chanMask = chans.mask;
+    return udp->wait_status(timeoutUs);
 }
 
-void tx_streamer::set_buffer_size(const size_t _buffer_size, const size_t num_kernel)
+void tx_streamer::create_buffer(const size_t _buffer_size, const size_t num_kernel)
 {
-
-    if (!buf || this->buffer_size != _buffer_size)
+    iio_device_set_kernel_buffers_count(dev, (unsigned int)num_kernel);
+    buf = iio_device_create_buffer(dev, _buffer_size, false);
+    if (!buf)
     {
-        // cancel first
-        if (buf)
-        {
-            iio_buffer_cancel(buf);
-        }
-        // then destroy
-        if (buf)
-        {
-            iio_buffer_destroy(buf);
-        }
-
-        items_in_buffer = 0;
-        // byte_offset = 0;
-
-        iio_device_set_kernel_buffers_count(this->dev, num_kernel);
-        buf = iio_device_create_buffer(this->dev, _buffer_size, false);
-        if (!buf)
-        {
-            SoapySDR_logf(SOAPY_SDR_ERROR, "Unable to create buffer!");
-            throw std::runtime_error("Unable to create buffer!\n");
-        }
+        SoapySDR_logf(SOAPY_SDR_ERROR, "Unable to create buffer!");
+        throw std::runtime_error("Unable to create buffer!\n");
     }
-
-    this->buffer_size = _buffer_size;
+    buffer_size = _buffer_size;
+    SoapySDR_logf(SOAPY_SDR_INFO, "TX buffer: %lu samples, %lu kernel buffers",
+                  (unsigned long)_buffer_size, (unsigned long)num_kernel);
 }
 
 size_t tx_streamer::get_mtu_size()
 {
-    return this->mtu_size;
-}
-
-void tx_streamer::set_buffer_size_by_samplerate(const size_t samplerate)
-{
-
-#define MAX_BUFF_SIZE 32000000LL
-#define MAX_TOTAL_SIZE 24000000LL
-#define MAX_CNT 64
-
-    // size_t blockSize = samplerate/8LL;
-    size_t blockSize = 1024 * 1280;
-    blockSize = (blockSize >> 12) << 12;
-    if (blockSize > MAX_BUFF_SIZE)
-        blockSize = MAX_BUFF_SIZE;
-    size_t kernel_buffer_cnt = MAX_TOTAL_SIZE / (blockSize);
-    if (kernel_buffer_cnt > MAX_CNT)
-        kernel_buffer_cnt = MAX_CNT;
-
-    blockSize = blockSize / 4;
-    this->set_buffer_size(blockSize, kernel_buffer_cnt);
-
-    // this->set_buffer_size(rounded_nb_samples_per_call);
-    SoapySDR_logf(SOAPY_SDR_INFO, "Auto setting Buffer Size: %lu with %d kernel ",
-                  (unsigned long)blockSize, kernel_buffer_cnt);
-
-    // Recompute MTU from buffer size change.
-    // We always set MTU size = Buffer Size.
-    // On buffer size adjustment to sample rate,
-    // MTU can be changed accordingly safely here.
-    set_mtu_size(this->buffer_size);
-}
-
-void tx_streamer::set_mtu_size(const size_t mtu_size)
-{
-
-    this->mtu_size = mtu_size;
-
-    SoapySDR_logf(SOAPY_SDR_INFO, "Set MTU Size: %lu", (unsigned long)mtu_size);
+    if (udp)
+        return udp->mtu();
+    return 4096;
 }
