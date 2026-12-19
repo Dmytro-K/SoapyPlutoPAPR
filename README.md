@@ -61,7 +61,9 @@ once per direction, and closes the connection on `deactivateStream()`. `readStre
 ### Formats and channels
 
 Every host format (`CF32`, `CS16`, `CS12`, `CS8`) works with every wire format, for channel 0,
-channel 1 or both. Samples are converted on the host:
+channel 1 or both. There is one stream per direction: for both channels pass `{0, 1}` to one
+`setupStream()`. A second `setupStream()` without `closeStream()` throws. Samples are converted on
+the host:
 
 | | RX | TX |
 |---|---|---|
@@ -102,6 +104,8 @@ device->setSampleRate(SOAPY_SDR_RX, 0, 1e6);  // the AD9361 runs at 8 MSPS
 - Both channels of a direction share the factor. It cannot be changed while the stream of that
   direction is active; `writeSetting()` throws then.
 - Changing the factor keeps the rate requested with `setSampleRate()` and reprograms the AD9361.
+  If the AD9361 cannot run at the result, it stays as it is, a warning is logged, and
+  `setSampleRate()` has to be called again. So to change both, set the factor first, then the rate.
 - A rate that needs more than 61.44 MSPS, or less than 25/48 MSPS, in the AD9361 is rejected with
   an exception. `getSampleRateRange()` and `listSampleRates()` take the factor into account.
 - The AD9361 has one sample rate for RX and TX. Setting one direction changes the other;

@@ -4,6 +4,7 @@
 #include "fake_iio.hpp"
 
 #include <ad9361.h>
+#include <atomic>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -46,7 +47,7 @@ struct iio_buffer
     const iio_device *dev;
     std::vector<uint8_t> data;
     ptrdiff_t step;
-    bool cancelled;
+    std::atomic<bool> cancelled;  // libiio allows cancelling from another thread
 };
 
 static iio_context *current = nullptr;
