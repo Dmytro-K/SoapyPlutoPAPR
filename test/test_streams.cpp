@@ -1131,6 +1131,83 @@ static void test_stop_while_blocked()
     printf("stop during blocking calls\n");
 }
 
+// One stream per direction; handles of closed streams stay invalid
+static void test_stream_handles()
+{
+    BoardOptions o;
+    for (const bool udp : {true, false})
+    {
+        FakeBoard board(o);
+        fake_iio.reset();
+        const Dev dev = open_device(udp ? udp_args(board) : std::string("tezuka_format=CS16"));
+        for (const int dir : {SOAPY_SDR_RX, SOAPY_SDR_TX})
+        {
+            context = std::string("handles ") + (udp ? "udp" : "iio") + (dir ? " rx" : " tx");
+            SoapySDR::Stream *a = dev->setupStream(dir, SOAPY_SDR_CS16, {0});
+            CHECK(dev->activateStream(a) == 0);
+            CHECK(contains(error_of([&] { dev->setupStream(dir, SOAPY_SDR_CS16, {1}); }),
+                           "closeStream"));
+            CHECK(dev->getStreamMTU(a) != 0 && dev->deactivateStream(a) == 0);  // not disturbed
+            dev->closeStream(a);
+
+            SoapySDR::Stream *b = dev->setupStream(dir, SOAPY_SDR_CS16, {1});
+            CHECK(a != b);
+            CHECK(dev->activateStream(a) == SOAPY_SDR_STREAM_ERROR);
+            dev->closeStream(a);
+            CHECK(dev->activateStream(b) == 0);
+            dev->closeStream(b);
+        }
+    }
+    printf("stream handles\n");
+}
+
+// The next stream gets the port and the channels although a reader still holds the old one
+static void test_reopen_with_reader()
+{
+    BoardOptions o;
+    for (const bool udp : {true, false})
+    {
+        context = std::string("reopen with a reader, ") + (udp ? "udp" : "iio");
+        FakeBoard board(o);
+        fake_iio.reset();
+        const Dev dev = open_device(udp ? udp_args(board) : std::string("tezuka_format=CS16"));
+        std::atomic<SoapySDR::Stream *> current(nullptr);
+        std::atomic<bool> quit(false);
+        std::thread reader([&] {
+            std::vector<int16_t> b0(2000), b1(2000);
+            void *ptrs[2] = {b0.data(), b1.data()};
+            int flags = 0;
+            long long t = 0;
+            while (!quit)
+                dev->readStream(current, ptrs, 1000, flags, t, 100);
+        });
+        int refused = 0, wrong = 0;
+        for (int k = 0; k < 200; k++)
+        {
+            const unsigned mask = 1 + unsigned(k) % 3;
+            try
+            {
+                current = dev->setupStream(SOAPY_SDR_RX, SOAPY_SDR_CS16, channel_list(mask));
+            }
+            catch (const std::exception &)
+            {
+                refused++;
+                continue;
+            }
+            if (dev->activateStream(current) != 0)
+                refused++;
+            if (fake_iio.rx_enabled() != (mask & 1) * 3 + (mask >> 1) * 12)
+                wrong++;
+            dev->closeStream(current);
+        }
+        quit = true;
+        reader.join();
+        CHECK(refused == 0);
+        CHECK(wrong == 0);
+    }
+    printf("reopen with a reader\n");
+}
+
 static void test_duplex()
 {
     context = "duplex";
@@ -1259,13 +1336,27 @@ static void test_sample_rate()
         CHECK(list.front() == 0.125e6 && list.back() == 7.68e6);
         CHECK(std::is_sorted(list.begin(), list.end()));
 
+        // both to a pair that neither old partner allows: the factor first
+        for (int k = 0; k < 2; k++)
+        {
+            dev->writeSetting(SOAPY_SDR_RX, 0, "decimation", "1");
+            dev->setSampleRate(SOAPY_SDR_RX, 0, 10e6);
+            CHECK(contains(error_of([&] { dev->setSampleRate(SOAPY_SDR_RX, 0, 100e3); }),
+                           "set decimation first"));
+            dev->writeSetting(SOAPY_SDR_RX, 0, "decimation", "8");
+            CHECK(fake_iio.phy_rate == 10000000);  // untouched, and reported as it is
+            CHECK(dev->getSampleRate(SOAPY_SDR_RX, 0) == 1.25e6);
+            dev->setSampleRate(SOAPY_SDR_RX, 0, 100e3);
+            CHECK(fake_iio.phy_rate == 800000 && dev->getSampleRate(SOAPY_SDR_RX, 0) == 100e3);
+        }
+
         // a factor the requested rate does not allow
         dev->setSampleRate(SOAPY_SDR_RX, 0, 5e6);
         dev->writeSetting(SOAPY_SDR_RX, 0, "decimation", "1");
         dev->setSampleRate(SOAPY_SDR_RX, 0, 40e6);
-        CHECK(contains(error_of([&] { dev->writeSetting(SOAPY_SDR_RX, 0, "decimation", "2"); }),
-                       "80 MSPS"));
-        CHECK(dev->readSetting(SOAPY_SDR_RX, 0, "decimation") == "1");
+        dev->writeSetting(SOAPY_SDR_RX, 0, "decimation", "2");
+        CHECK(fake_iio.phy_rate == 40000000 && dev->getSampleRate(SOAPY_SDR_RX, 0) == 20e6);
+        dev->writeSetting(SOAPY_SDR_RX, 0, "decimation", "1");
         for (const char *bad : {"3", "16", "0", "", "x2"})
             CHECK(
                 !error_of([&] { dev->writeSetting(SOAPY_SDR_RX, 0, "decimation", bad); }).empty());
@@ -1431,6 +1522,8 @@ int main(int argc, char **argv)
     test_tx_stall();
     test_tx_bursts();
     test_stop_while_blocked();
+    test_stream_handles();
+    test_reopen_with_reader();
     test_duplex();
     printf(failures == 0 ? "PASS\n" : "FAIL: %d checks\n", failures);
     return failures == 0 ? EXIT_SUCCESS : EXIT_FAILURE;

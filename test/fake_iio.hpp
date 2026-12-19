@@ -26,6 +26,7 @@ struct FakeIio
     }
     std::string attr(const std::string &device, const std::string &channel, bool output,
                      const std::string &name) const;
+    unsigned rx_enabled() const;  // scan elements enabled now, bit 0 is voltage0
 };
 
 extern FakeIio fake_iio;

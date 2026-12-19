@@ -65,6 +65,19 @@ std::string FakeIio::attr(const std::string &device, const std::string &channel,
     return it == chn->attrs.end() ? "" : it->second;
 }
 
+unsigned FakeIio::rx_enabled() const
+{
+    const iio_device *rx = iio_context_find_device(current, "cf-ad9361-lpc");
+    unsigned mask = 0;
+    for (unsigned i = 0; i < 4; i++)
+    {
+        const std::string id = "voltage" + std::to_string(i);
+        if (iio_device_find_channel(rx, id.c_str(), false)->enabled)
+            mask |= 1u << i;
+    }
+    return mask;
+}
+
 extern "C"
 {
 

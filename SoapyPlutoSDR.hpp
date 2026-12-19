@@ -37,6 +37,11 @@ public:
                 const WireFormat wire_format, const std::vector<size_t> &channels,
                 const SoapySDR::Kwargs &args, const IqNetConfig &net = IqNetConfig());
     ~rx_streamer();
+
+    // Give up the socket or the IIO buffer for good, so that the next stream can have them even
+    // while a call in another thread still holds this object. All calls fail after it.
+    void close();
+
     int recv(void *const *buffs, const size_t numElems, int &flags, long long &timeNs,
              const long timeoutUs = 100000);
     int start(const int flags, const long long timeNs, const size_t numElems);
@@ -64,6 +69,7 @@ private:
     std::mutex io_mutex;       // recv and everything it uses
     std::atomic<bool> interrupted{false};
     std::atomic<bool> active{false};
+    bool closed = false;  // written with both mutexes held
 
     std::vector<iio_channel *> channel_list;
     const iio_device *dev;
@@ -101,6 +107,7 @@ private:
     void udp_open(const IqNetConfig &net);
     int udp_start();
     void udp_stop();
+    void udp_close();
     void udp_interrupt();
     void udp_resume();
     int udp_recv(void *const *buffs, const size_t numElems, const long timeoutUs);
@@ -128,6 +135,7 @@ public:
                 const WireFormat wire_format, const std::vector<size_t> &channels,
                 const SoapySDR::Kwargs &args, const IqNetConfig &net = IqNetConfig());
     ~tx_streamer();
+    void close();  // as rx_streamer::close(); does not wait for a burst to be played
     int start(const unsigned interp);
     int stop();
     int send(const void *const *buffs, const size_t numElems, int &flags, const long long timeNs,
@@ -140,7 +148,9 @@ private:
     int send_buf();
     void create_buffer(const size_t _buffer_size, const size_t num_kernel);
 
-    std::mutex io_mutex;  // the IIO buffer
+    std::mutex control_mutex;  // start against close; taken before io_mutex
+    std::mutex io_mutex;       // the IIO buffer
+    bool closed = false;       // control_mutex
     std::vector<iio_channel *> channel_list;
     const iio_device *dev;
     const plutosdrStreamFormat format;
@@ -337,6 +347,8 @@ private:
     void check_factor(const int direction, const unsigned factor);
     bool factor_settable(const int direction) const;
     double min_phy_rate() const;
+    std::string plan_sample_rate(const int direction, const double rate, const unsigned factor,
+                                 long long &phy_rate, bool &x8) const;
     void apply_sample_rate(const int direction, const double rate, const unsigned factor);
     void close_streams(const int direction);
 
@@ -357,9 +369,15 @@ private:
     bool kernel_x8[2] = {false, false};     // the FPGA data port offers the old x8 filters
     bool kernel_x8_used[2] = {false, false};
 
-    mutable std::mutex stream_mutex;  // the two pointers only, never held during I/O
+    std::mutex setup_mutex[2];        // setupStream, by direction
+    mutable std::mutex stream_mutex;  // the members below, never held during I/O
     std::shared_ptr<rx_streamer> rx_stream;
     std::shared_ptr<tx_streamer> tx_stream;
+    // A stream handle is a number that is never used twice, not the address of the streamer:
+    // the next stream may get the same address, and an old handle must not work on it.
+    uintptr_t rx_handle = 0;
+    uintptr_t tx_handle = 0;
+    uintptr_t last_handle = 0;
 
     WireFormat wire_format = WIRE_CS16;
     IqNetConfig net;

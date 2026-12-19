@@ -649,9 +649,27 @@ void SoapyPlutoSDR::writeSetting(const int direction, const size_t channel, cons
         throw std::runtime_error(key + " cannot be changed while the stream is active");
     check_factor(direction, factor);
 
-    // keep the host sample rate the caller asked for
+    // Keep the host sample rate the caller asked for. If the AD9361 cannot run at what that
+    // needs, a setSampleRate() has to follow: refusing the factor would leave no order in which
+    // both can be changed.
     if (requested_rate[direction] > 0.0)
-        apply_sample_rate(direction, requested_rate[direction], factor);
+    {
+        long long phy_rate = 0;
+        bool x8 = false;
+        if (plan_sample_rate(direction, requested_rate[direction], factor, phy_rate, x8).empty())
+        {
+            apply_sample_rate(direction, requested_rate[direction], factor);
+        }
+        else
+        {
+            SoapySDR_logf(SOAPY_SDR_WARNING,
+                          "%g MSPS is not possible with %s=%u: the sample rate is %g MSPS until "
+                          "setSampleRate() is called",
+                          requested_rate[direction] / 1e6, key.c_str(), factor,
+                          getSampleRate(direction, channel) * pl_factor[direction] / factor / 1e6);
+            requested_rate[direction] = 0.0;
+        }
+    }
     pl_factor[direction] = factor;
 }
 
@@ -912,6 +930,13 @@ double SoapyPlutoSDR::min_phy_rate() const
 #endif
 }
 
+static std::string rate_order_hint(const int direction, const bool settable)
+{
+    return settable ? std::string("; to change both, set ") + factor_key(direction) +
+                          " first, then the rate"
+                    : "";
+}
+
 void SoapyPlutoSDR::setSampleRate(const int direction, const size_t channel, const double rate)
 {
     std::lock_guard<std::mutex> lock(rate_mutex);
@@ -919,12 +944,12 @@ void SoapyPlutoSDR::setSampleRate(const int direction, const size_t channel, con
     requested_rate[direction] = rate;
 }
 
-// Program the AD9361 for `rate` samples per second on the host. rate_mutex is held.
-// Throws before changing anything if the AD9361 cannot run at the rate this needs.
-void SoapyPlutoSDR::apply_sample_rate(const int direction, const double rate,
-                                      const unsigned factor)
+// The AD9361 rate for `rate` samples per second on the host, and whether the x8 filters of old
+// designs are needed for it. Returns what is wrong with the rate, or an empty string.
+std::string SoapyPlutoSDR::plan_sample_rate(const int direction, const double rate,
+                                            const unsigned factor, long long &phy_rate,
+                                            bool &x8) const
 {
-    const bool tx = direction == SOAPY_SDR_TX;
     const double wanted = rate * factor;
     const double min = min_phy_rate();
 
@@ -933,23 +958,38 @@ void SoapyPlutoSDR::apply_sample_rate(const int direction, const double rate,
         std::ostringstream msg;
         msg << "sample rate " << rate / 1e6 << " MSPS with " << factor_key(direction) << "="
             << factor << " needs the AD9361 at " << wanted / 1e6 << " MSPS; it supports at most "
-            << MAX_PHY_RATE / 1e6;
-        throw std::runtime_error(msg.str());
+            << MAX_PHY_RATE / 1e6 << rate_order_hint(direction, factor_settable(direction));
+        return msg.str();
     }
 
     // note that there are some gaps and rounding errors since we get truncated values from IIO
     // e.g. 25e6/12 = 2083333.333 is read as 2083333 but written as 2083334
     const double slack = 8.0;
-    const bool x8 = wanted < min - slack && factor == 1 && kernel_x8[direction];
+    x8 = wanted < min - slack && factor == 1 && kernel_x8[direction];
     const double phy = x8 ? wanted * 8 : wanted;
     if (phy < min - slack)
     {
         std::ostringstream msg;
         msg << "sample rate " << rate / 1e6 << " MSPS with " << factor_key(direction) << "="
-            << factor << " is too low: the AD9361 runs at " << min / 1e6 << " MSPS or more";
-        throw std::runtime_error(msg.str());
+            << factor << " is too low: the AD9361 runs at " << min / 1e6 << " MSPS or more"
+            << rate_order_hint(direction, factor_settable(direction));
+        return msg.str();
     }
-    const long long samplerate = (long long)std::max(std::round(phy), std::ceil(min));
+    phy_rate = (long long)std::max(std::round(phy), std::ceil(min));
+    return "";
+}
+
+// Program the AD9361 for `rate` samples per second on the host. rate_mutex is held.
+// Throws before changing anything if the AD9361 cannot run at the rate this needs.
+void SoapyPlutoSDR::apply_sample_rate(const int direction, const double rate,
+                                      const unsigned factor)
+{
+    const bool tx = direction == SOAPY_SDR_TX;
+    long long samplerate = 0;
+    bool x8 = false;
+    const std::string error = plan_sample_rate(direction, rate, factor, samplerate, x8);
+    if (!error.empty())
+        throw std::runtime_error(error);
 
     iio_channel_attr_write_longlong(iio_device_find_channel(dev, "voltage0", tx),
                                     "sampling_frequency", samplerate);

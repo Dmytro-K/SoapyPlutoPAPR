@@ -495,7 +495,7 @@ struct rx_streamer::UdpRx
     ~UdpRx()
     {
         if (udp_fd >= 0)
-            close(udp_fd);
+            ::close(udp_fd);
     }
 };
 
@@ -591,6 +591,14 @@ void rx_streamer::udp_interrupt()
 void rx_streamer::udp_resume()
 {
     udp->wake.clear();
+}
+
+// frees the port; the rest stays, a late recv() still looks at it
+void rx_streamer::udp_close()
+{
+    if (udp->udp_fd >= 0)
+        ::close(udp->udp_fd);
+    udp->udp_fd = -1;
 }
 
 int rx_streamer::udp_start()

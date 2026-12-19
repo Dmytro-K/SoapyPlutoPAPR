@@ -76,12 +76,11 @@ SoapySDR::ArgInfoList SoapyPlutoSDR::getStreamArgsInfo(const int direction,
     return streamArgs;
 }
 
-// A stream handle is an opaque pointer hiding either an rx_streamer or a tx_streamer.
 // The shared pointer keeps the streamer alive while a call in another thread uses it.
 std::shared_ptr<rx_streamer> SoapyPlutoSDR::find_rx_stream(SoapySDR::Stream *handle) const
 {
     std::lock_guard<std::mutex> lock(stream_mutex);
-    if (handle != nullptr && reinterpret_cast<rx_streamer *>(handle) == rx_stream.get())
+    if (handle != nullptr && reinterpret_cast<uintptr_t>(handle) == rx_handle)
         return rx_stream;
     return nullptr;
 }
@@ -89,21 +88,39 @@ std::shared_ptr<rx_streamer> SoapyPlutoSDR::find_rx_stream(SoapySDR::Stream *han
 std::shared_ptr<tx_streamer> SoapyPlutoSDR::find_tx_stream(SoapySDR::Stream *handle) const
 {
     std::lock_guard<std::mutex> lock(stream_mutex);
-    if (handle != nullptr && reinterpret_cast<tx_streamer *>(handle) == tx_stream.get())
+    if (handle != nullptr && reinterpret_cast<uintptr_t>(handle) == tx_handle)
         return tx_stream;
     return nullptr;
 }
 
-// Drop the stream of one direction. Its destructor stops it, outside of stream_mutex.
+// Drop the stream of one direction. It counts as open until its resources are free.
 void SoapyPlutoSDR::close_streams(const int direction)
 {
     std::shared_ptr<rx_streamer> rx;
     std::shared_ptr<tx_streamer> tx;
+    {
+        std::lock_guard<std::mutex> lock(stream_mutex);
+        if (direction == SOAPY_SDR_RX)
+            rx = rx_stream;
+        else
+            tx = tx_stream;
+    }
+    if (rx)
+        rx->close();
+    if (tx)
+        tx->close();
+
     std::lock_guard<std::mutex> lock(stream_mutex);
-    if (direction == SOAPY_SDR_RX)
-        rx.swap(rx_stream);
-    else
-        tx.swap(tx_stream);
+    if (rx && rx_stream == rx)
+    {
+        rx_stream.reset();
+        rx_handle = 0;
+    }
+    if (tx && tx_stream == tx)
+    {
+        tx_stream.reset();
+        tx_handle = 0;
+    }
 }
 
 SoapySDR::Stream *SoapyPlutoSDR::setupStream(const int direction, const std::string &format,
@@ -127,6 +144,21 @@ SoapySDR::Stream *SoapyPlutoSDR::setupStream(const int direction, const std::str
             "' -- Only CS8, CS12, CS16 and CF32 are supported by SoapyPlutoSDR module.");
     SoapySDR_logf(SOAPY_SDR_INFO, "Using format %s.", format.c_str());
 
+    if (direction != SOAPY_SDR_RX && direction != SOAPY_SDR_TX)
+        return nullptr;
+
+    // Taking over the open stream would silently give its user the data of other channels
+    std::lock_guard<std::mutex> setup(setup_mutex[direction]);
+    {
+        std::lock_guard<std::mutex> lock(stream_mutex);
+        if (direction == SOAPY_SDR_RX ? rx_stream != nullptr : tx_stream != nullptr)
+            throw std::runtime_error(
+                std::string("setupStream: there is one ") +
+                (direction == SOAPY_SDR_RX ? "RX" : "TX") +
+                " stream and it is open; call closeStream() first, and for both channels pass "
+                "{0, 1} to one setupStream()");
+    }
+
     const StreamChannels chans(channels);
     const size_t available = getNumChannels(direction);
     if (chans.channel[chans.count - 1] >= available)
@@ -145,9 +177,6 @@ SoapySDR::Stream *SoapyPlutoSDR::setupStream(const int direction, const std::str
 
     if (direction == SOAPY_SDR_RX)
     {
-        // the previous stream holds the UDP port or the IIO buffer
-        close_streams(direction);
-
         {
             std::lock_guard<std::mutex> lock(rx_device_mutex);
             iio_channel_attr_write_bool(iio_device_find_channel(dev, "altvoltage0", true),
@@ -159,13 +188,12 @@ SoapySDR::Stream *SoapyPlutoSDR::setupStream(const int direction, const std::str
 
         std::lock_guard<std::mutex> lock(stream_mutex);
         rx_stream = stream;
-        return reinterpret_cast<SoapySDR::Stream *>(stream.get());
+        rx_handle = ++last_handle;
+        return reinterpret_cast<SoapySDR::Stream *>(rx_handle);
     }
 
     else if (direction == SOAPY_SDR_TX)
     {
-        close_streams(direction);
-
         {
             std::lock_guard<std::mutex> lock(tx_device_mutex);
             iio_channel_attr_write_bool(iio_device_find_channel(dev, "altvoltage1", true),
@@ -177,7 +205,8 @@ SoapySDR::Stream *SoapyPlutoSDR::setupStream(const int direction, const std::str
 
         std::lock_guard<std::mutex> lock(stream_mutex);
         tx_stream = stream;
-        return reinterpret_cast<SoapySDR::Stream *>(stream.get());
+        tx_handle = ++last_handle;
+        return reinterpret_cast<SoapySDR::Stream *>(tx_handle);
     }
 
     return nullptr;
@@ -187,7 +216,6 @@ void SoapyPlutoSDR::closeStream(SoapySDR::Stream *handle)
 {
     if (const std::shared_ptr<rx_streamer> rx = find_rx_stream(handle))
     {
-        rx->stop(0);
         close_streams(SOAPY_SDR_RX);
 
         std::lock_guard<std::mutex> lock(rx_device_mutex);
@@ -380,12 +408,22 @@ rx_streamer::rx_streamer(const iio_device *_dev, const plutosdrStreamFormat _for
 
 rx_streamer::~rx_streamer()
 {
-    stop(0);
+    close();
+}
 
-    for (unsigned int i = 0; i < channel_list.size(); ++i)
-    {
-        iio_channel_disable(channel_list[i]);
-    }
+void rx_streamer::close()
+{
+    std::lock_guard<std::mutex> control(control_mutex);
+    stop_locked();
+
+    std::lock_guard<std::mutex> lock(io_mutex);
+    if (closed)
+        return;
+    closed = true;
+    if (udp)
+        udp_close();
+    for (iio_channel *chn : channel_list)
+        iio_channel_disable(chn);
 }
 
 bool rx_streamer::is_sync_burst(const uint8_t *b) const
@@ -536,6 +574,9 @@ int rx_streamer::recv(void *const *buffs, const size_t numElems, int &flags, lon
 {
     std::lock_guard<std::mutex> lock(io_mutex);
 
+    if (closed)
+        return SOAPY_SDR_STREAM_ERROR;
+
     if (udp)
         return udp_recv(buffs, numElems, timeoutUs);
 
@@ -567,6 +608,8 @@ int rx_streamer::recv(void *const *buffs, const size_t numElems, int &flags, lon
 int rx_streamer::start(const int flags, const long long timeNs, const size_t numElems)
 {
     std::lock_guard<std::mutex> control(control_mutex);
+    if (closed)
+        return SOAPY_SDR_STREAM_ERROR;
 
     // force proper stop before
     stop_locked();
@@ -630,6 +673,8 @@ void rx_streamer::stop_locked()
 void rx_streamer::set_buffer_size(const size_t _buffer_size, const size_t num_kernel)
 {
     std::lock_guard<std::mutex> control(control_mutex);
+    if (closed)
+        return;
 
     if (!buf || this->buffer_size != _buffer_size)
     {
@@ -723,19 +768,35 @@ tx_streamer::tx_streamer(const iio_device *_dev, const plutosdrStreamFormat _for
 
 tx_streamer::~tx_streamer()
 {
-    udp.reset();
+    close();
+}
 
-    if (buf)
+void tx_streamer::close()
+{
+    std::lock_guard<std::mutex> control(control_mutex);
+    if (closed)
+        return;
+    closed = true;
+    if (udp)
     {
-        iio_buffer_destroy(buf);
+        udp->stop(false);
+        return;
     }
 
-    for (unsigned int i = 0; i < channel_list.size(); ++i)
-        iio_channel_disable(channel_list[i]);
+    std::lock_guard<std::mutex> lock(io_mutex);
+    active = false;
+    if (buf)
+        iio_buffer_destroy(buf);
+    buf = nullptr;
+    for (iio_channel *chn : channel_list)
+        iio_channel_disable(chn);
 }
 
 int tx_streamer::start(const unsigned interp)
 {
+    std::lock_guard<std::mutex> control(control_mutex);
+    if (closed)
+        return SOAPY_SDR_STREAM_ERROR;
     if (udp)
         return udp->start(interp);
     active = true;
@@ -774,6 +835,8 @@ int tx_streamer::send(const void *const *buffs, const size_t numElems, int &flag
         return udp->send(src, numElems, end_burst, timeoutUs);
 
     std::lock_guard<std::mutex> lock(io_mutex);
+    if (!buf)
+        return SOAPY_SDR_STREAM_ERROR;  // closed
     const size_t items = std::min(buffer_size - items_in_buffer, numElems);
     if (items != 0)
         tx_convert_cs16(format, src, nch,
