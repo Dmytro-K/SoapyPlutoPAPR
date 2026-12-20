@@ -13,8 +13,15 @@
 #include <fstream>
 #include <memory>
 #include <stdexcept>
+#ifdef _WIN32
+#include <process.h>
+#include <uv.h>
+#define getpid _getpid
+#define setenv(name, value, overwrite) _putenv_s(name, value)
+#else
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 static const char USAGE[] =
     "usage: fake_board_server [options] [--] [command [arguments]]\n"
@@ -26,7 +33,7 @@ static const char USAGE[] =
     "takes\n"
     "                   the sample rate from it, and the command may read it.\n"
     "Returns the exit status of the command. Without a command it prints both variables and runs\n"
-    "until SIGINT or SIGTERM.\n"
+    "until SIGINT or SIGTERM (Windows: Ctrl-C).\n"
     "\n"
     "  --port N          control port, default: any free one\n"
     "  --rate R          sample rate of the AD9361 until libiio sets one, default 30.72e6\n"
@@ -37,8 +44,9 @@ static const char USAGE[] =
     "  --rx-samples N    stop sending after N samples, the stream stays open\n"
     "  --rx-gap N[:M]    lose M datagrams (default 1) after every N\n"
     "  --rx-drop A,B,..  lose these datagrams, the first one is 0\n"
-    "  --rx-gso          send segmented by the kernel: a receiver with UDP_GRO gets them in one\n"
-    "                    piece\n"
+    "  --rx-gso          let the system cut long sends into datagrams (UDP_SEGMENT, USO), which "
+    "a\n"
+    "                    receiver may get in one piece again\n"
     "\n"
     "  --tx-file FILE    write what is played: int16 little endian, I Q (A, then B), 12 and 8 "
     "bit\n"
@@ -121,7 +129,7 @@ public:
         const std::vector<int16_t> x = ref_decode_tx(wire, nch, rest.data(), whole);
         out.write(reinterpret_cast<const char *>(x.data()),
                   std::streamsize(x.size() * sizeof(x[0])));
-        rest.erase(rest.begin(), rest.begin() + long(whole));
+        rest.erase(rest.begin(), rest.begin() + ptrdiff_t(whole));
     }
     void end()
     {
@@ -152,6 +160,100 @@ double number(const std::string &text)
     return v;
 }
 
+#ifdef _WIN32
+
+// Windows gives the arguments in the code page of the user, and libuv wants UTF-8
+std::string to_utf8(const std::string &text)
+{
+    std::vector<wchar_t> wide(text.size() + 1);
+    std::vector<char> utf8(4 * text.size() + 1);
+    if (MultiByteToWideChar(CP_ACP, 0, text.c_str(), -1, wide.data(), int(wide.size())) == 0 ||
+        WideCharToMultiByte(CP_UTF8, 0, wide.data(), -1, utf8.data(), int(utf8.size()), nullptr,
+                            nullptr) == 0)
+        throw std::runtime_error("argument " + text);
+    return utf8.data();
+}
+
+// Runs the command or waits for Ctrl-C
+class Runner
+{
+public:
+    Runner()
+    {
+        uv_loop_init(&loop);
+        loop.data = this;
+        uv_signal_init(&loop, &ctrl_c);
+    }
+    ~Runner()
+    {
+        uv_walk(
+            &loop,
+            [](uv_handle_t *h, void *) {
+                if (uv_is_closing(h) == 0)
+                    uv_close(h, nullptr);
+            },
+            nullptr);
+        uv_run(&loop, UV_RUN_DEFAULT);
+        uv_loop_close(&loop);
+    }
+    Runner(const Runner &) = delete;
+    Runner &operator=(const Runner &) = delete;
+
+    void block_signals()
+    {
+    }
+    void wait_for_signal()
+    {
+        uv_signal_start(&ctrl_c, [](uv_signal_t *h, int) { uv_stop(h->loop); }, SIGINT);
+        uv_run(&loop, UV_RUN_DEFAULT);
+    }
+
+    int run(char **command)  // returns its exit status
+    {
+        std::vector<std::string> texts;
+        for (char **a = command; *a != nullptr; a++)
+            texts.push_back(to_utf8(*a));
+        std::vector<char *> args;
+        for (const std::string &a : texts)
+            args.push_back(const_cast<char *>(a.c_str()));
+        args.push_back(nullptr);
+        uv_stdio_container_t stdio[3];
+        for (int k = 0; k < 3; k++)
+        {
+            stdio[k].flags = UV_INHERIT_FD;
+            stdio[k].data.fd = k;
+        }
+        uv_process_options_t options = uv_process_options_t();
+        options.file = args[0];
+        options.args = args.data();
+        options.stdio = stdio;
+        options.stdio_count = 3;
+        options.exit_cb = [](uv_process_t *p, int64_t status, int) {
+            static_cast<Runner *>(p->loop->data)->result = unsigned(status);
+            uv_stop(p->loop);
+        };
+        const int r = uv_spawn(&loop, &process, &options);
+        if (r != 0)
+        {
+            fprintf(stderr, "fake_board_server: %s: %s\n", command[0], uv_strerror(r));
+            return 127;
+        }
+        uv_signal_start(&ctrl_c, [](uv_signal_t *, int) {}, SIGINT);  // it reaches the command
+        uv_run(&loop, UV_RUN_DEFAULT);
+        if (result > 255)  // a crash, or a DLL was not found
+            fprintf(stderr, "fake_board_server: %s ended with 0x%08x\n", command[0], result);
+        return int(result);
+    }
+
+private:
+    uv_loop_t loop;
+    uv_signal_t ctrl_c;
+    uv_process_t process;
+    unsigned result = 0;
+};
+
+#else
+
 pid_t child = -1;
 
 void pass_signal(const int sig)
@@ -160,26 +262,54 @@ void pass_signal(const int sig)
         kill(child, sig);
 }
 
-// exit status of the command, or 128 + signal as a shell has it
-int run(char **command)
+// Not with libuv: its uv_spawn() does not work under the thread
+// sanitizer.
+class Runner
 {
-    child = fork();
-    if (child == 0)
+public:
+    Runner()
     {
-        execvp(command[0], command);
-        fprintf(stderr, "fake_board_server: %s: %s\n", command[0], strerror(errno));
-        _exit(127);
+        sigemptyset(&stop);
+        sigaddset(&stop, SIGINT);
+        sigaddset(&stop, SIGTERM);
     }
-    if (child < 0)
-        throw std::runtime_error("fork");
-    signal(SIGINT, pass_signal);
-    signal(SIGTERM, pass_signal);
-    int status = 0;
-    while (waitpid(child, &status, 0) < 0)
-        if (errno != EINTR)
-            throw std::runtime_error("waitpid");
-    return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
-}
+
+    void block_signals()  // before the threads of the board start
+    {
+        pthread_sigmask(SIG_BLOCK, &stop, nullptr);
+    }
+    void wait_for_signal()
+    {
+        int sig = 0;
+        sigwait(&stop, &sig);
+    }
+
+    // exit status of the command, or 128 + signal as a shell has it
+    int run(char **command)
+    {
+        child = fork();
+        if (child == 0)
+        {
+            execvp(command[0], command);
+            fprintf(stderr, "fake_board_server: %s: %s\n", command[0], strerror(errno));
+            _exit(127);
+        }
+        if (child < 0)
+            throw std::runtime_error("fork");
+        signal(SIGINT, pass_signal);
+        signal(SIGTERM, pass_signal);
+        int status = 0;
+        while (waitpid(child, &status, 0) < 0)
+            if (errno != EINTR)
+                throw std::runtime_error("waitpid");
+        return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+    }
+
+private:
+    sigset_t stop;
+};
+
+#endif
 
 int serve(int argc, char **argv)
 {
@@ -264,7 +394,9 @@ int serve(int argc, char **argv)
     const bool own_state = state.empty();
     if (own_state)
     {
-        const char *dir = getenv("TMPDIR");
+        const char *dir = nullptr;
+        for (const char *name : {"TMPDIR", "TMP", "TEMP"})
+            dir = dir != nullptr ? dir : getenv(name);
         state = std::string(dir != nullptr ? dir : "/tmp") + "/fake_board_" +
                 std::to_string(getpid()) + ".state";
     }
@@ -300,14 +432,10 @@ int serve(int argc, char **argv)
              " bad=" + std::to_string(r.bad) + " bursts=" + std::to_string(r.eob_ends.size()));
     };
 
-    sigset_t stop;
-    sigemptyset(&stop);
-    sigaddset(&stop, SIGINT);
-    sigaddset(&stop, SIGTERM);
+    Runner runner;
     const bool alone = k >= argc;
     if (alone)
-        pthread_sigmask(SIG_BLOCK, &stop, nullptr);  // before the threads of the board start
-
+        runner.block_signals();
     int status = EXIT_SUCCESS;
     {
         const FakeBoard board(options);
@@ -318,12 +446,11 @@ int serve(int argc, char **argv)
         {
             printf("IQNET_TEST_PORT=%s\nFAKE_IIO_STATE=%s\n", port.c_str(), state.c_str());
             fflush(stdout);
-            int sig = 0;
-            sigwait(&stop, &sig);
+            runner.wait_for_signal();
         }
         else
         {
-            status = run(argv + k);
+            status = runner.run(argv + k);
         }
     }
     if (own_state)

@@ -7,13 +7,37 @@
 
 #include <cmath>
 #include <cstdio>
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <time.h>
+#endif
 
-static double now(const clockid_t clock)
+static double wall_time()
 {
+    return std::chrono::duration<double>(clk::now().time_since_epoch()).count();
+}
+
+static double cpu_time()  // of this thread
+{
+#ifdef _WIN32
+    FILETIME unused, kernel, user;  // 100 ns, but only counted every 15.6 ms
+    GetThreadTimes(GetCurrentThread(), &unused, &unused, &kernel, &user);
+    return 1e-7 * (double(kernel.dwLowDateTime) + double(user.dwLowDateTime) +
+                   4294967296.0 * (double(kernel.dwHighDateTime) + double(user.dwHighDateTime)));
+#else
     timespec t;
-    clock_gettime(clock, &t);
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
     return double(t.tv_sec) + double(t.tv_nsec) * 1e-9;
+#endif
+}
+
+// the compiler must not leave out work whose result nobody reads
+const void *volatile bench_sink;
+static void keep(const void *data)
+{
+    bench_sink = data;
+    std::atomic_signal_fence(std::memory_order_seq_cst);
 }
 
 static const char *const FORMATS[] = {SOAPY_SDR_CF32, SOAPY_SDR_CS16, SOAPY_SDR_CS12,
@@ -23,7 +47,7 @@ static const char *const WIRE_NAMES[] = {"CS16", "CS12", "CS8"};
 
 static void bench_convert()
 {
-    const size_t block = 960, loops = 50000;
+    const size_t block = 960;
     std::vector<uint8_t> host(block * 8), wire(block * 8);
     std::vector<float> f(block * 2);
     for (size_t k = 0; k < f.size(); k++)
@@ -41,8 +65,10 @@ static void bench_convert()
             printf("%-4s%-18s", FORMATS[k], tx ? " -> wire (TX)" : " <- wire (RX)");
             for (const WireFormat w : WIRES)
             {
-                const double t = now(CLOCK_THREAD_CPUTIME_ID);
-                for (size_t i = 0; i < loops; i++)
+                const double begin = cpu_time();
+                double t = 0;
+                size_t i = 0;
+                for (; i % 1000 != 0 || (t = cpu_time() - begin) < 0.2; i++)
                 {
                     if (tx)
                     {
@@ -56,9 +82,9 @@ static void bench_convert()
                         rx_unpack(w, wire.data(), 1, 0, a.data(), block);
                         rx_to_host(format, a.data(), host.data(), block);
                     }
-                    __asm__ volatile("" : : : "memory");
+                    keep(tx ? wire.data() : host.data());
                 }
-                printf("%10.0f", double(block * loops) / (now(CLOCK_THREAD_CPUTIME_ID) - t) / 1e6);
+                printf("%10.0f", double(block * i) / t / 1e6);
             }
             printf("\n");
         }
@@ -90,7 +116,7 @@ static void bench_transmit()
                     const size_t n = dev.getStreamMTU(s), total = 40000000;
                     const std::vector<float> f(n * 2, 0.5f);
                     const void *ptrs[2] = {f.data(), f.data()};
-                    const double wall = now(CLOCK_MONOTONIC), cpu = now(CLOCK_THREAD_CPUTIME_ID);
+                    const double wall = wall_time(), cpu = cpu_time();
                     size_t done = 0;
                     while (done < total)
                     {
@@ -104,9 +130,8 @@ static void bench_transmit()
                         done += size_t(r);
                     }
                     printf("%s -> %-4s x%zu, %4zu B       %12.0f%12.0f\n", FORMATS[k],
-                           WIRE_NAMES[w], nch, payload,
-                           double(done) / (now(CLOCK_MONOTONIC) - wall) / 1e6,
-                           double(done) / (now(CLOCK_THREAD_CPUTIME_ID) - cpu) / 1e6);
+                           WIRE_NAMES[w], nch, payload, double(done) / (wall_time() - wall) / 1e6,
+                           double(done) / (cpu_time() - cpu) / 1e6);
                     dev.deactivateStream(s);
                     dev.closeStream(s);
                 }

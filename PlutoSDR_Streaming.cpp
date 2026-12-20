@@ -48,14 +48,17 @@ StreamChannels::StreamChannels(const std::vector<size_t> &channels)
 }
 
 // activateStream() has only an error code to say why, the rest goes to the log
-template <typename F> static int start_udp(const char *what, const F &start)
+template <typename F>
+static int start_udp(const char *what, std::atomic<bool> &refused_busy, const F &start)
 {
+    refused_busy = false;
     try
     {
         start();
     }
     catch (const Error &e)
     {
+        refused_busy = e.code == IQNET_ERR_BUSY;
         SoapySDR_logf(SOAPY_SDR_ERROR, "iqnet %s: %s", what, e.what());
         return SOAPY_SDR_STREAM_ERROR;
     }
@@ -226,18 +229,21 @@ SoapySDR::Stream *SoapyPlutoSDR::setupStream(const int direction, const std::str
     return nullptr;
 }
 
+// The local oscillator stays on if another program streams: it needs it.
 void SoapyPlutoSDR::closeStream(SoapySDR::Stream *handle)
 {
     if (const std::shared_ptr<rx_streamer> rx = find_rx_stream(handle))
     {
         close_streams(SOAPY_SDR_RX);
-        radio->power_lo(DIR_RX, false);
+        if (!rx->was_refused_busy())
+            radio->power_lo(DIR_RX, false);
     }
     else if (const std::shared_ptr<tx_streamer> tx = find_tx_stream(handle))
     {
         tx->stop();
         close_streams(SOAPY_SDR_TX);
-        radio->power_lo(DIR_TX, false);
+        if (!tx->was_refused_busy())
+            radio->power_lo(DIR_TX, false);
     }
 }
 
@@ -511,7 +517,7 @@ int rx_streamer::start(const int flags, const long long timeNs, const size_t num
         return SOAPY_SDR_STREAM_ERROR;
 
     if (udp)
-        return start_udp("RX", [&] { udp->start(decim); });
+        return start_udp("RX", refused_busy, [&] { udp->start(decim); });
 
     // force proper stop before
     stop_locked();
@@ -689,7 +695,7 @@ int tx_streamer::start(const unsigned interp)
     if (closed)
         return SOAPY_SDR_STREAM_ERROR;
     if (udp)
-        return start_udp("TX", [&] { udp->start(interp); });
+        return start_udp("TX", refused_busy, [&] { udp->start(interp); });
     active = true;
     return 0;
 }

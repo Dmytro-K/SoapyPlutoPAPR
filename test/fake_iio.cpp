@@ -6,12 +6,16 @@
 // and a test can look up the frequency. One setting per line, the last line is "end":
 //   phy_rate=30720000
 //   ad9361-phy|altvoltage0|out|frequency=433920000
+//
+// With FAKE_IIO_SCAN=<number> a scan ends with this error, with FAKE_IIO_SCAN=none there is not
+// even a context for it. A context with a URI usb:... can be open only once at a time.
 
 #include "fake_iio.hpp"
 
 #include <ad9361.h>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -19,6 +23,7 @@
 #include <iio.h>
 #include <map>
 #include <memory>
+#include <thread>
 
 FakeIio fake_iio;
 
@@ -47,6 +52,7 @@ struct iio_device
 struct iio_context
 {
     iio_device phy, rx, tx;
+    bool usb = false;
 };
 
 struct iio_buffer
@@ -58,6 +64,7 @@ struct iio_buffer
 };
 
 static iio_context *current = nullptr;
+static std::atomic<bool> usb_open(false);
 
 // what a board that has just booted says; the port is not there until it has been selected
 static void set_initial_values(iio_context *c)
@@ -119,7 +126,8 @@ static void save_state()
             for (const auto &attr : chn->attrs)
                 text += d->name + "|" + chn->id + (chn->output ? "|out|" : "|in|") + attr.first +
                         "=" + attr.second + "\n";
-    std::ofstream(state_file(), std::ios::trunc) << text << "end\n";
+    // binary: fake_board_server of Linux also reads the file of a program that runs under wine
+    std::ofstream(state_file(), std::ios::trunc | std::ios::binary) << text << "end\n";
 }
 
 static bool is_rate(const char *attr)
@@ -152,9 +160,13 @@ unsigned FakeIio::rx_enabled() const
 extern "C"
 {
 
-    iio_context *iio_create_context_from_uri(const char *)
+    iio_context *iio_create_context_from_uri(const char *uri)
     {
+        const bool usb = strncmp(uri, "usb:", 4) == 0;
+        if (usb && usb_open.exchange(true))
+            return nullptr;
         current = new iio_context;
+        current->usb = usb;
         current->phy.name = "ad9361-phy";
         current->rx.name = "cf-ad9361-lpc";
         current->tx.name = "cf-ad9361-dds-core-lpc";
@@ -187,8 +199,14 @@ extern "C"
 
     void iio_context_destroy(iio_context *c)
     {
+        const bool usb = c->usb;
         delete c;
         current = nullptr;
+        if (usb)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));  // it takes its time
+            usb_open = false;
+        }
     }
 
     iio_device *iio_context_find_device(const iio_context *c, const char *name)
@@ -392,6 +410,9 @@ extern "C"
 
     iio_scan_context *iio_create_scan_context(const char *, unsigned int)
     {
+        const char *const error = getenv("FAKE_IIO_SCAN");
+        if (error != nullptr && strcmp(error, "none") == 0)
+            return nullptr;
         return reinterpret_cast<iio_scan_context *>(&fake_iio);
     }
 
@@ -401,6 +422,8 @@ extern "C"
 
     ssize_t iio_scan_context_get_info_list(iio_scan_context *, iio_context_info ***list)
     {
+        if (const char *const error = getenv("FAKE_IIO_SCAN"))
+            return atoi(error);
         static iio_context_info *one[] = {reinterpret_cast<iio_context_info *>(&fake_iio)};
         *list = one;
         return 1;

@@ -20,8 +20,9 @@ struct RxStats
 };
 
 /**
- * RX stream of the board over UDP. start(), stop(), recv() and stats() may be called from
- * different threads at the same time.
+ * RX stream of the board over UDP. An I/O thread takes the datagrams from the system while the
+ * stream runs, so a caller that comes late loses nothing until NetConfig::rcvbuf bytes wait.
+ * start(), stop(), recv() and stats() may be called from different threads at the same time.
  */
 class UdpRx
 {
@@ -61,12 +62,12 @@ public:
     RxStats stats() const;
 
 private:
-    struct Net;  // sockets and buffers
-    int fill(const long long waitUs);
-    bool board_alive();
+    struct Net;  // I/O thread, sockets and buffers
+    int fill(const size_t wanted, const clk::time_point &deadline);
+    void accept(const uint8_t *d, const size_t len);
     void start_locked(const unsigned decim);
     void stop_locked();
-    void stop_and_wait();
+    void stop_and_wait(const bool and_close);
     int report_gap(const uint64_t samples);
     size_t want_payload() const;
     uint64_t bytes_to_samples(const uint64_t bytes) const;

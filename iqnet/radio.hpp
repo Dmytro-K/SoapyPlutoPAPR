@@ -16,6 +16,26 @@ static constexpr double MAX_PHY_RATE = 61.44e6;  // AD9361, both directions toge
 
 const char *factor_name(const Direction dir);  // "decimation" or "interpolation"
 
+// The context of libiio, one per URI and process: a USB device cannot be opened twice. The last
+// user closes it.
+class SharedContext
+{
+public:
+    SharedContext() = default;
+    ~SharedContext();
+    SharedContext(const SharedContext &) = delete;
+    SharedContext &operator=(const SharedContext &) = delete;
+
+    void open(const IioApi &api, const std::string &uri);  // once; throws Error
+    iio_context *get() const
+    {
+        return ctx.get();
+    }
+
+private:
+    std::shared_ptr<iio_context> ctx;
+};
+
 /**
  * The AD9361 behind libiio: gain, frequency, bandwidth, and the sample rate together with the
  * factor of the filters in the PL. All methods may be called from any thread.
@@ -66,6 +86,7 @@ public:
     int set_agc(const size_t channel, const int mode);  // IQNET_AGC_*
     int get_agc(const size_t channel, int &mode) const;
     int power_lo(const Direction dir, const bool on);
+    bool lo_is_on(const Direction dir) const;  // false also if it cannot be read
 
     // Owned by the caller while it changes a factor or starts a stream, which fixes the factor
     typedef std::unique_lock<std::mutex> RateLock;
@@ -100,7 +121,7 @@ private:
     int write_bandwidth(const Direction dir, const double hz);
 
     const IioApi *api;
-    std::shared_ptr<iio_context> ctx;
+    SharedContext ctx;
     iio_device *phy = nullptr;
     iio_device *ports[2] = {nullptr, nullptr};
     mutable std::mutex attr_mutex[2];         // attributes of one direction

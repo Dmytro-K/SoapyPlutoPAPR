@@ -69,6 +69,10 @@ public:
     {
         return udp ? udp->is_started() : bool(active);
     }
+    bool was_refused_busy() const  // the last start(): another program streams
+    {
+        return refused_busy;
+    }
 
     size_t get_mtu_size();
 
@@ -80,6 +84,7 @@ private:
     std::mutex control_mutex;  // start/stop/resize; taken before io_mutex
     std::mutex io_mutex;       // recv and everything it uses
     std::atomic<bool> active{false};
+    std::atomic<bool> refused_busy{false};
     bool closed = false;  // written with both mutexes held
 
     std::vector<iio_channel *> channel_list;
@@ -123,6 +128,10 @@ public:
     int read_status(size_t &chanMask, int &flags, long long &timeNs, const long timeoutUs);
     size_t get_mtu_size();
     bool is_active() const;
+    bool was_refused_busy() const  // as rx_streamer
+    {
+        return refused_busy;
+    }
 
 private:
     int send_buf();
@@ -141,6 +150,7 @@ private:
     size_t buffer_size = 0;
     size_t items_in_buffer = 0;
     std::atomic<bool> active{false};
+    std::atomic<bool> refused_busy{false};
 
     std::unique_ptr<UdpTx> udp;
 };

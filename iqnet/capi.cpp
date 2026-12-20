@@ -143,6 +143,38 @@ static void radio_on(Radio &radio, const Direction dir)
                radio.error_text(port < 0 ? port : lo).c_str());
 }
 
+/**
+ * Start a stream with the radio on. After a failure the local oscillator is off again if it was
+ * off before. A busy board belongs to another program, which needs it on and may have turned it on
+ * only after we looked.
+ */
+template <typename F>
+static void start_with_radio(Radio *const radio, const Direction dir, const F &start)
+{
+    const bool was_on = radio != nullptr && radio->lo_is_on(dir);
+    if (radio != nullptr)
+        radio_on(*radio, dir);
+    bool busy = false;
+    try
+    {
+        try
+        {
+            start();
+        }
+        catch (const Error &e)
+        {
+            busy = e.code == IQNET_ERR_BUSY;
+            throw;
+        }
+    }
+    catch (...)
+    {
+        if (radio != nullptr && !busy && !was_on)
+            radio->power_lo(dir, false);
+        throw;
+    }
+}
+
 // A struct of the caller, which may be older or newer than this library. What an older caller
 // does not know is 0; a newer one must leave unknown members 0, or it would be ignored silently.
 template <typename T> static T read_struct(const T *in, const size_t v1)
@@ -232,17 +264,24 @@ int iqnet_scan_create(iqnet_scan **scan)
         if (api == nullptr)
             throw Error(IQNET_ERR_NO_LIBIIO, "cannot load libiio: " + err);
         std::unique_ptr<iqnet_scan> result(new iqnet_scan);
+        ptrdiff_t r = -EIO;
         if (iio_scan_context *const ctx = api->create_scan_context("ip", 0))
         {
             iio_context_info **list = nullptr;
-            const ssize_t n = api->scan_context_get_info_list(ctx, &list);
-            for (ssize_t k = 0; k < n; k++)
+            r = api->scan_context_get_info_list(ctx, &list);
+            for (ptrdiff_t k = 0; k < r; k++)
                 result->found.emplace_back(api->context_info_get_uri(list[k]),
                                            api->context_info_get_description(list[k]));
-            if (n >= 0)
+            if (r >= 0)
                 api->context_info_list_free(list);
             api->scan_context_destroy(ctx);
         }
+        if (r == -ENODEV)
+            throw Error(IQNET_ERR_NOT_SUPPORTED, "this libiio cannot search the network");
+        if (r < 0)  // no errno if it comes from avahi, so there is no text for it
+            throw Error(IQNET_ERR_RADIO, "cannot search the network (libiio error " +
+                                             std::to_string(r) +
+                                             "); on Linux avahi-daemon must run");
         const int n = int(result->found.size());
         *scan = result.release();
         return n;
@@ -592,18 +631,9 @@ int iqnet_rx_start(iqnet_device *device, const iqnet_stream_config *config)
         const std::shared_ptr<UdpRx> rx =
             std::make_shared<UdpRx>(device->net, full ? HOST_CS16_FULL : HostFormat(c.format),
                                     wire_format(*device, c, DIR_RX), c.channels);
-        if (device->radio)
-            radio_on(*device->radio, DIR_RX);
-        try
-        {
+        start_with_radio(device->radio.get(), DIR_RX, [&] {
             rx->start(device->radio ? device->radio->factor(DIR_RX) : device->factors[DIR_RX]);
-        }
-        catch (...)
-        {
-            if (device->radio)
-                device->radio->power_lo(DIR_RX, false);
-            throw;
-        }
+        });
         std::lock_guard<std::mutex> lock(device->stream_mutex);
         device->rx = rx;
         return IQNET_OK;
@@ -623,6 +653,8 @@ int iqnet_rx_read(iqnet_device *device, void *const *buffers, const uint32_t sam
                                timeout_us(timeout_ms));
         if (r == IQNET_ERR_STREAM)
             return fail(r, "the board ended the stream");
+        if (r == 0 && samples != 0)  // stopped meanwhile
+            return fail(IQNET_ERR_STREAM, "RX is not running");
         return r;
     });
 }
@@ -684,18 +716,9 @@ int iqnet_tx_start(iqnet_device *device, const iqnet_stream_config *config)
         const Radio::RateLock rates = lock_rates(*device);
         const std::shared_ptr<UdpTx> tx = std::make_shared<UdpTx>(
             device->net, HostFormat(c.format), wire_format(*device, c, DIR_TX), c.channels);
-        if (device->radio)
-            radio_on(*device->radio, DIR_TX);
-        try
-        {
+        start_with_radio(device->radio.get(), DIR_TX, [&] {
             tx->start(device->radio ? device->radio->factor(DIR_TX) : device->factors[DIR_TX]);
-        }
-        catch (...)
-        {
-            if (device->radio)
-                device->radio->power_lo(DIR_TX, false);
-            throw;
-        }
+        });
         std::lock_guard<std::mutex> lock(device->stream_mutex);
         device->tx = tx;
         return IQNET_OK;

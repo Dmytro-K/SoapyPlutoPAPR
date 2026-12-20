@@ -17,7 +17,9 @@ sudo make install
 - [libiio](https://github.com/analogdevicesinc/libiio)
 - [libad9361](https://github.com/analogdevicesinc/libad9361-iio)
 - [SoapySDR](https://github.com/pothosware/SoapySDR)
-- [libuv](https://libuv.org)
+- [libuv](https://libuv.org) 1.27 or later
+
+For Windows see [docs/windows.md](docs/windows.md).
 
 ## Layout
 
@@ -27,6 +29,8 @@ sudo make install
 | `iqnet/` | the core without SoapySDR: streams over UDP, sample conversion, control of the AD9361 |
 | `iqnet/iqnet.h` | C interface of the core, for programs that do not use SoapySDR |
 | `iqnet/iqnet_proto.h` | the protocol, a verbatim copy of the header of the kernel module |
+| `cmake/` | cross build for Windows |
+| `docs/windows.md` | how to build and test on Windows |
 | `test/` | tests on localhost, with a software model of the board and a fake libiio |
 
 The build makes two libraries:
@@ -35,6 +39,7 @@ The build makes two libraries:
 - `libiqnet.so.1`, the C library. It is installed with `iqnet.h`. It loads libiio and libad9361
   when a device is opened, so it can be used without them: streaming still works, control of the
   radio does not. The environment variables `IQNET_LIBIIO` and `IQNET_LIBAD9361` name other files.
+  On Windows it is `iqnet.dll`.
   `cmake -DIQNET_SHARED=OFF` leaves this library out.
 
 ## Documentation
@@ -59,7 +64,7 @@ it's recommended that you adjust the `xo_correction` value with the observed PPM
 | `tezuka_udp_port` | default `30432` | local UDP port the board sends RX data to |
 | `tezuka_udp_host` | IPv4 / hostname | board address; default: host of `uri=ip:...`, `hostname=`, or the address libiio resolved |
 | `tezuka_udp_ctrl_port` | default `30433` | TCP control port of the board |
-| `tezuka_udp_rcvbuf` | bytes, default 32 MiB | socket receive buffer (needs `net.core.rmem_max` at least this big, or CAP_NET_ADMIN) |
+| `tezuka_udp_rcvbuf` | bytes, default 32 MiB | socket receive buffer (Linux: needs `net.core.rmem_max` at least this big, or CAP_NET_ADMIN), and size of the ring in the process (at least 1 MiB). The reader may be late by what the ring holds |
 | `tezuka_udp_blocks`, `tezuka_udp_block_size`, `tezuka_udp_gso` | integers (blocks 1..64, block_size a multiple of the payload up to 16 MiB, gso 0..44) | `tezuka_udp_path=kernel` only, passed to the board as `START ... blocks= block_size= gso=` |
 
 Everything over the FPGA streamer, in both directions, on one line:
@@ -152,6 +157,11 @@ datagram with `seq == 0 && offset == 0` in the middle of a stream means the boar
 stream: it is reported as an overflow and the decoder starts over. Only datagrams from the board
 address are accepted.
 
+A thread of the module takes the datagrams from the system. Where the system can do it (Linux:
+UDP_GRO and UDP_SEGMENT, Windows: URO and USO), many datagrams are handed over in one piece, in
+both directions. The environment variable `IQNET_UDP_OFFLOAD=0` turns this off. Try it if a network
+driver loses or corrupts data.
+
 ### TX over UDP
 
 The FPGA takes the datagrams off the network before Linux sees them and buffers them in a 256 KiB
@@ -189,6 +199,7 @@ build/test/tezuka_bench
 ```
 
 `tezuka_bench` prints the throughput of the sample conversion and of `writeStream()`.
+`iqnet_net_probe` shows what the network code can do on this computer at the full rate of 1 Gbit/s.
 
 `fake_board_server` is the model of the board as a program. It runs a command, for example a test
 of a program that uses `libiqnet`, and tells it the port of the board in `IQNET_TEST_PORT`:

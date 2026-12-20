@@ -17,27 +17,19 @@
 // of the wire format on the way. A datagram is only completed when there is credit for it,
 // so everything send() reports as taken has left the host when it returns, except
 // for less than one datagram.
+//
+// Threads: between start() and stop() an I/O thread owns the loop. It takes the status
+// datagrams, notices when the board hangs up, and hands the packed datagrams to the system on
+// behalf of the writer, who waits for that.
 
 #include "tx.hpp"
 
 #include "iqnet_proto.h"
 
 #include <algorithm>
-#include <cerrno>
 #include <cstdio>
 #include <cstring>
-#include <fcntl.h>
-#include <netinet/udp.h>
-#include <poll.h>
-#include <stdexcept>
-#include <sys/socket.h>
-#include <sys/uio.h>
 #include <thread>
-#include <unistd.h>
-
-#if defined(__linux__) && !defined(UDP_SEGMENT)
-#define UDP_SEGMENT 103
-#endif
 
 static_assert(sizeof(iqnet_tx_hdr) == IQNET_TX_HDR_LEN, "iqnet_tx_hdr must be 16 bytes");
 static_assert(sizeof(iqnet_tx_status) == IQNET_STATUS_LEN, "iqnet_tx_status must be 64 bytes");
@@ -55,12 +47,12 @@ constexpr int CTRL_STOP_MS = 12000;
 constexpr int CTRL_STATS_MS = 1000;
 constexpr std::chrono::milliseconds STALL(20);
 constexpr std::chrono::milliseconds DRAIN_STALL(50);
-constexpr size_t MAX_SEGMENTS = 64;      // UDP_MAX_SEGMENTS of every kernel with UDP GSO
-constexpr size_t MAX_GSO_BYTES = 65000;  // one GSO send is limited like one IP packet
+constexpr size_t MAX_SEGMENTS = 64;       // the limit of every Linux that can split a send
+constexpr size_t MAX_SEND_BYTES = 65000;  // one send is limited like one IP packet
 constexpr size_t IP_UDP_HDR_LEN = 28;
 constexpr uint64_t MAX_IN_FLIGHT = 1000;        // datagrams; the PL has 1024 descriptors
 constexpr size_t DEFAULT_START_LEVEL = 131072;  // half of the FIFO of the PL
-constexpr int SOCKET_BUFFER = 1 << 20;          // well above the FIFO of the board
+constexpr size_t SOCKET_BUFFER = 1 << 20;       // well above the FIFO of the board
 
 // distance from b to a on the 48 bit offset scale
 int64_t offset_diff(const uint64_t a, const uint64_t b)
@@ -75,6 +67,7 @@ UdpTx::UdpTx(const NetConfig &_cfg, const HostFormat _format, const WireFormat _
     : cfg(_cfg), format(_format), wire(_wire), chan_mask(_chan_mask),
       nch(mask_channels(_chan_mask))
 {
+    io.on_wake = [this] { on_wake(); };
 }
 
 UdpTx::~UdpTx()
@@ -86,7 +79,7 @@ size_t UdpTx::mtu() const
 {
     // before TXSTART the limit of the board is not known yet; assume the protocol's
     const size_t len = payload != 0 ? payload : stream_payload(cfg, wire, nch, IQNET_MAX_PAYLOAD);
-    const size_t n = std::min(MAX_SEGMENTS, MAX_GSO_BYTES / (IQNET_TX_HDR_LEN + len));
+    const size_t n = std::min(MAX_SEGMENTS, MAX_SEND_BYTES / (IQNET_TX_HDR_LEN + len));
     return n * len / wire_unit_bytes(wire, nch) * wire_unit_samples(wire);
 }
 
@@ -95,7 +88,7 @@ void UdpTx::start(const unsigned interp)
     stop(false);
 
     std::lock_guard<std::mutex> session(session_mutex);
-    std::lock_guard<std::mutex> io(io_mutex);
+    std::lock_guard<std::mutex> writer(io_mutex);
     std::lock_guard<std::mutex> reader(reader_mutex);
     try
     {
@@ -116,35 +109,14 @@ void UdpTx::start_session(const unsigned interp)
         throw Error(IQNET_ERR_CONNECT, err + " (is iqnetd running on the board?)");
     }
 
-    udp_fd = socket(AF_INET, SOCK_DGRAM, 0);
-    if (udp_fd < 0)
-    {
-        throw Error(IQNET_ERR_STREAM, std::string("UDP socket: ") + strerror(errno));
-    }
-    set_cloexec(udp_fd);
-    fcntl(udp_fd, F_SETFL, fcntl(udp_fd, F_GETFL) | O_NONBLOCK);
-    setsockopt(udp_fd, SOL_SOCKET, SO_SNDBUF, &SOCKET_BUFFER, sizeof(SOCKET_BUFFER));
-    setsockopt(udp_fd, SOL_SOCKET, SO_RCVBUF, &SOCKET_BUFFER, sizeof(SOCKET_BUFFER));
-#ifdef __linux__
-    // the PL does not reassemble IP fragments: too long datagrams must fail instead
-    const int discover = IP_PMTUDISC_DO;
-    setsockopt(udp_fd, IPPROTO_IP, IP_MTU_DISCOVER, &discover, sizeof(discover));
-#endif
-
+    sock.open();
+    sock.set_send_buffer(SOCKET_BUFFER);
+    sock.set_receive_buffer(SOCKET_BUFFER);
+    sock.forbid_fragments();  // the PL does not reassemble them: too long datagrams must fail
     // the PL compares the source address with the peer of the control connection
-    struct sockaddr_in a;
-    memset(&a, 0, sizeof(a));
-    socklen_t len = sizeof(a);
-    if (getsockname(ctrl.fd, (struct sockaddr *)&a, &len) == 0)
-        a.sin_port = 0;
-    len = sizeof(a);
-    if (bind(udp_fd, (const struct sockaddr *)&a, sizeof(a)) != 0 ||
-        getsockname(udp_fd, (struct sockaddr *)&a, &len) != 0)
-    {
-        throw Error(IQNET_ERR_STREAM, std::string("bind: ") + strerror(errno));
-    }
+    sock.bind(ctrl.local_address(), 0);
 
-    std::string cmd = "TXSTART " + std::to_string(ntohs(a.sin_port)) + " " + wire_mode(wire);
+    std::string cmd = "TXSTART " + std::to_string(sock.port()) + " " + wire_mode(wire);
     if (chan_mask != 1)
         cmd += " channels=" + std::to_string(chan_mask);
     if (interp != 1)
@@ -192,49 +164,50 @@ void UdpTx::start_session(const unsigned interp)
                                            " B/datagram");
     }
 
-    memset(&a, 0, sizeof(a));
-    a.sin_family = AF_INET;
-    a.sin_addr = ctrl.peer;
-    a.sin_port = htons(uint16_t(port));
-    if (connect(udp_fd, (const struct sockaddr *)&a, sizeof(a)) != 0)
-    {
-        throw Error(IQNET_ERR_STREAM, std::string("connect: ") + strerror(errno));
-    }
-#ifdef __linux__
-    int mtu = 0;
-    len = sizeof(mtu);
+    sock.connect(ctrl.peer, uint16_t(port));
+    const size_t mtu = sock.mtu();
     const size_t packet = IP_UDP_HDR_LEN + IQNET_TX_HDR_LEN + payload;
-    if (getsockopt(udp_fd, IPPROTO_IP, IP_MTU, &mtu, &len) == 0 && size_t(mtu) < packet)
+    if (mtu != 0 && mtu < packet)
     {
         throw Error(IQNET_ERR_INVALID, "a payload of " + std::to_string(payload) + " needs MTU " +
                                            std::to_string(packet) + " on the interface to " +
                                            addr_str(ctrl.peer) + ", it has " +
                                            std::to_string(mtu));
     }
-#endif
 
     samples = payload / wire_unit_bytes(wire, nch) * wire_unit_samples(wire);
     for (size_t ch = 0; ch < nch; ch++)
         work[ch].assign(2 * samples, 0);
-    batch = std::min(MAX_SEGMENTS, MAX_GSO_BYTES / (IQNET_TX_HDR_LEN + payload));
+    batch = std::min(MAX_SEGMENTS, MAX_SEND_BYTES / (IQNET_TX_HDR_LEN + payload));
     slab.assign(batch * (IQNET_TX_HDR_LEN + payload), 0);
     fill = queued = 0;
-    gso = true;
-    sent = 0;
+    split = sock.split_sent(IQNET_TX_HDR_LEN + payload);
+    position = 0;
     seq = 0;
     burst_open = closed = silence_reported = false;
-    refused = forced = 0;
+    refusals = forced = 0;
+    job = JOB_NONE;
+    {
+        std::lock_guard<std::mutex> status(status_mutex);
+        have_status = false;
+        status_seq = 0;
+        consumed = 0;
+        last_status = last_move = clk::now();
+        underflows_seen = 0;
+        underflows_pending = 0;
+        st = TxStats();
+        ended = false;
+    }
 
-    std::lock_guard<std::mutex> status(status_mutex);
-    have_status = false;
-    status_seq = 0;
-    consumed = 0;
-    last_status = last_move = clk::now();
-    underflows_seen = 0;
-    underflows_pending = 0;
-    st = TxStats();
-    ended = false;
-    started = true;
+    fine_timer.reset(new FineTimer);
+    sock.start_receiving();
+    ctrl.monitor([this] {
+        std::lock_guard<std::mutex> status(status_mutex);
+        ended = true;
+        moved.notify_all();
+    });
+    started = true;  // from here on TXSTOP is needed
+    io.start_thread();
 
     logmsg(IQNET_LOG_INFO,
            "iqnet: transmitting %s, channel mask %u, interpolation %u, to %s:%lu, "
@@ -245,10 +218,13 @@ void UdpTx::start_session(const unsigned interp)
 
 void UdpTx::end_session()
 {
-    if (ctrl.fd >= 0 && started)
+    io.stop_thread();
+    ctrl.monitor(nullptr);
+    if (ctrl.is_open() && started)
     {
         std::string line;
-        if (ctrl.send_all("TXSTATS\n") && ctrl.read_line(CTRL_STATS_MS, line))
+        const bool answers = ctrl.send_all("TXSTATS\n") && ctrl.read_line(CTRL_STATS_MS, line);
+        if (answers)
         {
             logmsg(IQNET_LOG_INFO, "iqnet board: %s", line.c_str());
             unsigned long long gaps = 0, late = 0, drops = 0, bad = 0;
@@ -262,21 +238,23 @@ void UdpTx::end_session()
                        "bad=%llu",
                        gaps, late, drops, bad);
         }
-        if (!ctrl.send_all("TXSTOP\n") || !ctrl.read_line(CTRL_STOP_MS, line) ||
-            line.compare(0, 2, "OK") != 0)
+        if (!answers)  // closing the connection stops the stream as well
+            logmsg(IQNET_LOG_WARNING, "iqnet: %s does not answer, closing the connection",
+                   addr_str(ctrl.peer).c_str());
+        else if (!ctrl.send_all("TXSTOP\n") || !ctrl.read_line(CTRL_STOP_MS, line) ||
+                 line.compare(0, 2, "OK") != 0)
             logmsg(IQNET_LOG_WARNING, "iqnet: TXSTOP not confirmed (%s)", line.c_str());
     }
     ctrl.close();
-    if (udp_fd >= 0)
-        close(udp_fd);
-    udp_fd = -1;
+    sock.close();
+    fine_timer.reset();
 
     if (started)
         logmsg(IQNET_LOG_INFO,
                "iqnet host: TX datagrams=%lu bytes=%llu played=%llu forced=%llu "
                "refused=%llu",
-               (unsigned long)seq, (unsigned long long)sent, (unsigned long long)consumed,
-               (unsigned long long)forced, (unsigned long long)refused);
+               (unsigned long)seq, (unsigned long long)position, (unsigned long long)consumed,
+               (unsigned long long)forced, (unsigned long long)refusals);
     started = false;
 }
 
@@ -289,23 +267,26 @@ void UdpTx::stop(const bool drain)
     if (drain)
     {
         // a writer that still runs in another thread means the burst is not over
-        std::unique_lock<std::mutex> io(io_mutex, std::try_to_lock);
-        if (io.owns_lock() && !burst_open && fill == 0)
+        std::unique_lock<std::mutex> writer(io_mutex, std::try_to_lock);
+        if (writer.owns_lock() && !burst_open && fill == 0)
             drain_burst();
     }
 
-    stopping = true;
-    wake.set();
-    std::lock_guard<std::mutex> io(io_mutex);
+    {
+        std::lock_guard<std::mutex> status(status_mutex);  // the waiting threads look at it there
+        stopping = true;
+    }
+    moved.notify_all();
+    io.wake();  // gives up what the system does not take
+    std::lock_guard<std::mutex> writer(io_mutex);
     std::lock_guard<std::mutex> reader(reader_mutex);
     end_session();
-    wake.clear();
     stopping = false;
 }
 
 uint64_t UdpTx::in_flight() const
 {
-    const int64_t d = offset_diff(sent, consumed);
+    const int64_t d = offset_diff(position, consumed);
     return d > 0 ? uint64_t(d) : 0;
 }
 
@@ -313,80 +294,80 @@ uint64_t UdpTx::in_flight() const
 void UdpTx::drain_burst()
 {
     const clk::time_point begin = clk::now();
-    for (;;)
+    std::unique_lock<std::mutex> status(status_mutex);
+    while (in_flight() != 0)
     {
-        poll_status();
-        clk::time_point deadline;
-        {
-            std::lock_guard<std::mutex> status(status_mutex);
-            if (in_flight() == 0)
-                break;
-            deadline = std::max(begin, last_move) + DRAIN_STALL;
-        }
+        if (ended)
+            return;
+        const clk::time_point deadline = std::max(begin, last_move) + DRAIN_STALL;
         if (clk::now() >= deadline)
         {
+            status.unlock();
             logmsg(IQNET_LOG_WARNING, "iqnet TX: the board did not play the whole burst");
             return;
         }
-        struct pollfd fds[2] = {{udp_fd, POLLIN, 0}, {ctrl.fd, POLLIN, 0}};
-        if (poll(fds, 2, ms_until(deadline)) > 0 && fds[1].revents != 0 && !ctrl.service())
-            return;
+        moved.wait_until(status, deadline);
     }
-    if (sent != 0)  // consumed counts at the FIFO; let the filters and the DAC FIFO run out
+    status.unlock();
+    if (position != 0)  // consumed counts at the FIFO; let the filters and the DAC FIFO run out
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
 }
 
-// Take every status datagram queued on the socket; never blocks.
-void UdpTx::poll_status()
+uint8_t *UdpTx::receive_buffer(size_t &size)
 {
-    std::lock_guard<std::mutex> status(status_mutex);
-    for (;;)
-    {
-        uint8_t b[2 * IQNET_STATUS_LEN];
-        const ssize_t n = recv(udp_fd, b, sizeof(b), MSG_DONTWAIT);
-        if (n < 0)
-        {
-            if (errno == ECONNREFUSED)
-                note_refused();
-            else if (errno != EINTR)
-                return;
-            continue;
-        }
-        if (n < IQNET_STATUS_LEN || get_le32(b) != IQNET_STATUS_MAGIC)
-            continue;
-        // The board cannot have played what was never sent: a leftover of another session.
-        // Believing it would switch the flow control off for good.
-        const uint64_t played = get_le64(b + 8) & IQNET_TX_OFFSET_MASK;
-        if (offset_diff(played, sent) > 0)
-            continue;
-        const uint32_t s = get_le32(b + 4);
-        if (have_status && int32_t(s - status_seq) <= 0)
-            continue;  // reordered or duplicate
-        have_status = true;
-        status_seq = s;
-        last_status = clk::now();
+    size = sizeof(status_buffer);
+    return status_buffer;
+}
 
-        if (offset_diff(played, consumed) > 0)
-        {
-            consumed = played;
-            last_move = last_status;
-        }
-        st.gaps = get_le32(b + 32);
-        st.late = get_le32(b + 36);
-        st.drops = get_le32(b + 40);
-        st.bad = get_le32(b + 44);
-        const uint32_t underflows = get_le32(b + 28);
+// A status datagram
+void UdpTx::received(const size_t len, const uint32_t from, const bool cut)
+{
+    const uint8_t *const b = status_buffer;
+    (void)from;  // the socket is connected: nobody else gets through
+    if (cut || len < IQNET_STATUS_LEN || get_le32(b) != IQNET_STATUS_MAGIC)
+        return;
+
+    std::lock_guard<std::mutex> status(status_mutex);
+    // The board cannot have played what was never sent: a leftover of another session.
+    // Believing it would switch the flow control off for good.
+    const uint64_t played = get_le64(b + 8) & IQNET_TX_OFFSET_MASK;
+    if (offset_diff(played, position) > 0)
+        return;
+    const uint32_t s = get_le32(b + 4);
+    if (have_status && int32_t(s - status_seq) <= 0)
+        return;  // reordered or duplicate
+    have_status = true;
+    status_seq = s;
+    last_status = clk::now();
+
+    bool news = false;
+    if (offset_diff(played, consumed) > 0)
+    {
+        consumed = played;
+        last_move = last_status;
+        news = true;
+    }
+    st.gaps = get_le32(b + 32);
+    st.late = get_le32(b + 36);
+    st.drops = get_le32(b + 40);
+    st.bad = get_le32(b + 44);
+    const uint32_t underflows = get_le32(b + 28);
+    if (underflows != underflows_seen)
+    {
         st.underflows = underflows;
         underflows_pending += underflows - underflows_seen;
         underflows_seen = underflows;
+        news = true;
     }
+    if (news)
+        moved.notify_all();
 }
 
-// ECONNREFUSED: the ICMP answer of the board's Linux to a datagram the PL did not take.
-// The socket reports every ICMP message once.
-void UdpTx::note_refused()
+// The ICMP answer of the board's Linux to a datagram the PL did not take. The socket reports
+// every ICMP message once.
+void UdpTx::refused()
 {
-    if (refused++ == 0)
+    if (refusals++ == 0)
         logmsg(IQNET_LOG_WARNING,
                "iqnet TX: %s refuses the data: the PL does not take it off the network "
                "(is the link 1 Gbit/s?)",
@@ -403,14 +384,14 @@ bool UdpTx::have_credit()
 // Returns 1 if it may, 0 on timeout, or a IQNET_ERR_* error.
 int UdpTx::wait_credit(const clk::time_point &deadline)
 {
+    std::unique_lock<std::mutex> status(status_mutex);
     for (;;)
     {
-        if (stopping || ctrl.fd < 0)
+        if (stopping || ended)
             return IQNET_ERR_STREAM;
 
-        poll_status();
         const clk::time_point now = clk::now();
-        if (have_credit())
+        if (in_flight() + payload <= window)
         {
             closed = false;
             return 1;
@@ -420,43 +401,27 @@ int UdpTx::wait_credit(const clk::time_point &deadline)
             closed = true;
             closed_since = now;
         }
-
-        clk::time_point stall_end;
-        clk::time_point heard;
-        {
-            std::lock_guard<std::mutex> status(status_mutex);
-            stall_end = std::max(closed_since, last_move) + STALL;
-            heard = last_status;
-        }
+        const clk::time_point stall_end = std::max(closed_since, last_move) + STALL;
         if (now >= stall_end)
         {
             closed_since = now;
             forced++;
             return 1;
         }
-        if (!silence_reported && now - heard > std::chrono::seconds(1))
+        if (!silence_reported && now - last_status > std::chrono::seconds(1))
         {
             silence_reported = true;
+            status.unlock();
             logmsg(IQNET_LOG_WARNING,
-                   "iqnet TX: no status datagrams from %s: is UDP from the board blocked "
-                   "by a firewall?",
-                   addr_str(ctrl.peer).c_str());
+                   "iqnet TX: no status datagrams from %s: is the link 1 Gbit/s, and does a "
+                   "firewall block UDP to port %u?",
+                   addr_str(ctrl.peer).c_str(), (unsigned)sock.port());
+            status.lock();
+            continue;
         }
-        struct pollfd fds[3] = {{udp_fd, POLLIN, 0}, {ctrl.fd, POLLIN, 0}, {wake.fd(), POLLIN, 0}};
-        const int r = poll(fds, 3, ms_until(std::min(deadline, stall_end)));
-        if (r < 0 && errno != EINTR)
-        {
-            logmsg(IQNET_LOG_ERROR, "iqnet TX: poll: %s", strerror(errno));
-            return IQNET_ERR_STREAM;
-        }
-        if (r > 0 && fds[1].revents != 0 && !ctrl.service())
-        {
-            ended = true;
-            return IQNET_ERR_STREAM;
-        }
-        // not before poll(): a caller that never waits has to hear of the end as well
         if (now >= deadline)
             return 0;
+        moved.wait_until(status, std::min(deadline, stall_end));
     }
 }
 
@@ -464,129 +429,149 @@ int UdpTx::wait_credit(const clk::time_point &deadline)
 void UdpTx::pack_datagram(const bool eob)
 {
     uint8_t *d = slab.data() + queued * (IQNET_TX_HDR_LEN + payload);
-    const uint64_t offset = sent;
+    const uint64_t offset = position;
     put_le32(d, IQNET_TX_MAGIC);
     put_le32(d + 4, seq);
     put_le64(d + 8, offset | (eob ? IQNET_TX_F_EOB : 0));
     const int16_t *const rails[MAX_CHANNELS] = {work[0].data(), work[1].data()};
     tx_pack(wire, rails, nch, d + IQNET_TX_HDR_LEN, samples);
-    sent = (offset + payload) & IQNET_TX_OFFSET_MASK;
+    position = (offset + payload) & IQNET_TX_OFFSET_MASK;
     seq++;
     queued++;
     fill = 0;
     burst_open = !eob;
 }
 
-// Hand datagrams first..queued-1 to the kernel, as many as it takes in one call.
-// Returns their number or -1 with errno.
-ssize_t UdpTx::transmit(const size_t first)
-{
-    const size_t stride = IQNET_TX_HDR_LEN + payload;
-    uint8_t *const data = slab.data() + first * stride;
-    const size_t n = queued - first;
-#ifdef __linux__
-    if (gso && n > 1)
-    {
-        struct iovec iov = {data, n * stride};
-        union
-        {
-            struct cmsghdr align;
-            char buf[CMSG_SPACE(sizeof(uint16_t))];
-        } control;
-        memset(&control, 0, sizeof(control));
-        struct msghdr msg;
-        memset(&msg, 0, sizeof(msg));
-        msg.msg_iov = &iov;
-        msg.msg_iovlen = 1;
-        msg.msg_control = control.buf;
-        msg.msg_controllen = sizeof(control.buf);
-        struct cmsghdr *c = CMSG_FIRSTHDR(&msg);
-        c->cmsg_level = IPPROTO_UDP;
-        c->cmsg_type = UDP_SEGMENT;
-        c->cmsg_len = CMSG_LEN(sizeof(uint16_t));
-        const uint16_t segment = uint16_t(stride);
-        memcpy(CMSG_DATA(c), &segment, sizeof(segment));
-
-        const ssize_t r = sendmsg(udp_fd, &msg, MSG_DONTWAIT);
-        if (r >= 0)
-            return ssize_t(n);
-        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS ||
-            errno == ECONNREFUSED)
-            return -1;
-        // the kernel or the interface cannot segment; sendmmsg() reports real errors
-        gso = false;
-        logmsg(IQNET_LOG_DEBUG, "iqnet TX: no UDP GSO (%s), using sendmmsg", strerror(errno));
-    }
-
-    struct mmsghdr msgs[MAX_SEGMENTS];
-    struct iovec iov[MAX_SEGMENTS];
-    memset(msgs, 0, n * sizeof(msgs[0]));
-    for (size_t i = 0; i < n; i++)
-    {
-        iov[i].iov_base = data + i * stride;
-        iov[i].iov_len = stride;
-        msgs[i].msg_hdr.msg_iov = &iov[i];
-        msgs[i].msg_hdr.msg_iovlen = 1;
-    }
-    return sendmmsg(udp_fd, msgs, unsigned(n), MSG_DONTWAIT);
-#else
-    return ::send(udp_fd, data, stride, MSG_DONTWAIT) < 0 ? -1 : 1;
-#endif
-}
-
 // Send the packed datagrams. Returns 0 or a IQNET_ERR_* error.
 int UdpTx::flush()
 {
-    const clk::time_point deadline = clk::now() + std::chrono::seconds(1);
-    size_t done = 0;
-    int result = 0;
-    while (done < queued)
-    {
-        const ssize_t r = transmit(done);
-        if (r > 0)
-        {
-            done += size_t(r);
-            continue;
-        }
-        if (errno == EINTR)
-            continue;
-        if (errno == ECONNREFUSED)
-        {
-            note_refused();  // about an earlier datagram; this one was not sent
-            continue;
-        }
-        if ((errno == EAGAIN || errno == EWOULDBLOCK || errno == ENOBUFS) && !stopping &&
-            clk::now() < deadline)
-        {
-            // a full interface queue (ENOBUFS) does not show in poll(), hence the short wait
-            struct pollfd p = {udp_fd, POLLOUT, 0};
-            if (errno == ENOBUFS)
-                std::this_thread::sleep_for(std::chrono::microseconds(100));
-            else
-                poll(&p, 1, 10);
-            continue;
-        }
-        if (!stopping)
-            logmsg(IQNET_LOG_ERROR, "iqnet TX: send: %s%s", strerror(errno),
-                   errno == EMSGSIZE ? " (the payload exceeds the MTU)" : "");
-        result = IQNET_ERR_STREAM;
-        break;
-    }
+    if (queued == 0)
+        return 0;
+    std::unique_lock<std::mutex> lock(job_mutex);
+    job = JOB_POSTED;
+    io.wake();
+    job_done.wait(lock, [this] { return job == JOB_DONE; });
+    job = JOB_NONE;
     queued = 0;
-    return result;
+    return job_error;
+}
+
+// On the loop: somebody has called io.wake()
+void UdpTx::on_wake()
+{
+    {
+        std::lock_guard<std::mutex> lock(job_mutex);
+        if (job != JOB_POSTED && job != JOB_ACTIVE)
+            return;
+        if (job == JOB_ACTIVE && !stopping)
+            return;  // sent() goes on with it
+        job = JOB_ACTIVE;
+    }
+    if (stopping)
+    {
+        // The system may still have a part of the slab. Nobody touches it before the socket is
+        // closed.
+        finish_job(IQNET_ERR_STREAM);
+        return;
+    }
+    job_sent = 0;
+    job_deadline = clk::now() + std::chrono::seconds(1);
+    send_job();
+}
+
+void UdpTx::finish_job(const int result)
+{
+    {
+        std::lock_guard<std::mutex> lock(job_mutex);
+        job = JOB_DONE;
+        job_error = result;
+    }
+    job_done.notify_one();
+}
+
+void UdpTx::send_job()
+{
+    const size_t stride = IQNET_TX_HDR_LEN + payload;
+    while (job_sent < queued)
+    {
+        const size_t n = split ? queued - job_sent : 1;
+        const int r = sock.send(slab.data() + job_sent * stride, n * stride);
+        if (r == UdpSocket::QUEUED)
+        {
+            job_in_system = n;
+            return;
+        }
+        if (!job_result(r, n))
+            return;
+    }
+    finish_job(0);
+}
+
+void UdpTx::sent(const int result)
+{
+    {
+        std::lock_guard<std::mutex> lock(job_mutex);
+        if (job != JOB_ACTIVE)
+            return;  // given up
+    }
+    if (job_result(result, job_in_system))
+        send_job();
+}
+
+// Returns false if the job has ended.
+bool UdpTx::job_result(const int result, const size_t datagrams)
+{
+    if (result == 0)
+    {
+        job_sent += datagrams;
+        return true;
+    }
+    const bool may_retry = !stopping && clk::now() < job_deadline;
+    if (result == UdpSocket::REFUSED)
+    {
+        refused();  // about an earlier datagram; this one was not sent
+        if (may_retry)
+            return true;
+    }
+    else if (result == UdpSocket::FULL)
+    {
+        // Rare: the window is smaller than the socket buffer. It may be the queue of the network
+        // card, and nothing tells when that has room again. Windows would sleep far too long;
+        // there the next send() is queued in the system.
+        if (may_retry)
+        {
+#ifndef _WIN32
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+#endif
+            return true;
+        }
+    }
+    else if (split)
+    {
+        // the system or the interface cannot do it; single datagrams report the real errors
+        logmsg(IQNET_LOG_DEBUG, "iqnet TX: sending datagrams one by one (%s)",
+               UdpSocket::error_text(result));
+        sock.split_sent(0);
+        split = false;
+        return true;
+    }
+    if (!stopping)
+        logmsg(IQNET_LOG_ERROR, "iqnet TX: send: %s%s", UdpSocket::error_text(result),
+               result == UdpSocket::TOO_LONG ? " (the payload exceeds the MTU)" : "");
+    finish_job(IQNET_ERR_STREAM);
+    return false;
 }
 
 int UdpTx::send(const void *const *buffs, const size_t num, const bool eob,
                 const int64_t timeoutUs)
 {
-    std::lock_guard<std::mutex> io(io_mutex);
-    if (!started || stopping || ctrl.fd < 0)
+    std::lock_guard<std::mutex> writer(io_mutex);
+    if (!started || stopping || ended)
         return IQNET_ERR_STREAM;
 
     const clk::time_point deadline = deadline_in(timeoutUs);
     const size_t elem = host_elem_size(format);
     size_t done = 0;
-    poll_status();  // keeps the socket queue short even if the window never closes
 
     for (;;)
     {
@@ -642,7 +627,7 @@ TxStats UdpTx::stats()
 {
     std::lock_guard<std::mutex> status(status_mutex);
     TxStats s = st;
-    s.sent = sent;
+    s.sent = position;
     s.consumed = consumed;
     s.datagrams = payload != 0 ? s.sent / payload : 0;
     return s;
@@ -653,24 +638,19 @@ int UdpTx::wait_status(const int64_t timeoutUs)
     const clk::time_point deadline = deadline_in(timeoutUs);
     {
         std::lock_guard<std::mutex> reader(reader_mutex);
+        std::unique_lock<std::mutex> status(status_mutex);
         for (;;)
         {
-            if (started)
-                poll_status();
+            if (underflows_pending != 0)
             {
-                std::lock_guard<std::mutex> status(status_mutex);
-                if (underflows_pending != 0)
-                {
-                    underflows_pending--;
-                    return IQNET_ERR_UNDERFLOW;
-                }
+                underflows_pending--;
+                return IQNET_ERR_UNDERFLOW;
             }
             if (clk::now() >= deadline)
                 return IQNET_ERR_TIMEOUT;
-            if (!started || stopping)
+            if (!started || stopping || ended)
                 break;
-            struct pollfd fds[2] = {{udp_fd, POLLIN, 0}, {wake.fd(), POLLIN, 0}};
-            poll(fds, 2, ms_until(deadline));
+            moved.wait_until(status, deadline);
         }
     }
     // nothing to wait for: keep a status thread from spinning, but let start() proceed

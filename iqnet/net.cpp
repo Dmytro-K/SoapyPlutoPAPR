@@ -2,20 +2,18 @@
 #include "net.hpp"
 
 #include <algorithm>
-#include <arpa/inet.h>
 #include <cerrno>
 #include <climits>
 #include <cstdlib>
 #include <cstring>
-#include <fcntl.h>
-#include <netdb.h>
-#include <netinet/tcp.h>
-#include <poll.h>
+#include <uv.h>
+#ifndef _WIN32
+#include <netinet/in.h>
 #include <sys/socket.h>
-#include <unistd.h>
+#endif
 
 #ifndef MSG_NOSIGNAL
-#define MSG_NOSIGNAL 0
+#define MSG_NOSIGNAL 0  // libuv sets SO_NOSIGPIPE on such systems
 #endif
 
 namespace iqnet
@@ -45,32 +43,11 @@ void put_le64(uint8_t *p, const uint64_t v)
     put_le32(p + 4, uint32_t(v >> 32));
 }
 
-void set_cloexec(const int fd)
-{
-    const int fl = fcntl(fd, F_GETFD);
-    if (fl >= 0)
-        fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
-}
-
-std::string addr_str(const in_addr &a)
-{
-    char s[INET_ADDRSTRLEN] = "?";
-    inet_ntop(AF_INET, &a, s, sizeof(s));
-    return s;
-}
-
 clk::time_point deadline_in(const int64_t timeoutUs)
 {
     const long long max = 365LL * 24 * 3600 * 1000000;
     const long long us = std::min<long long>(std::max<long long>(timeoutUs, 0), max);
     return clk::now() + std::chrono::microseconds(us);
-}
-
-int ms_until(const clk::time_point &deadline)
-{
-    const long long us =
-        std::chrono::duration_cast<std::chrono::microseconds>(deadline - clk::now()).count();
-    return us <= 0 ? 0 : int(std::min<long long>((us + 999) / 1000, INT_MAX));
 }
 
 unsigned mask_channels(const unsigned mask)
@@ -111,7 +88,7 @@ WireFormat choose_wire(const NetConfig &cfg, const double rate, const size_t nch
             return wire;
     }
     logmsg(IQNET_LOG_WARNING,
-           "iqnet: %g MSPS with %u channel(s) do not fit into 1 Gbit/s even as CS8: data will "
+           "iqnet: %g MSPS with %u channel(s) do not fit into 1 Gbit/s even as CS8: data may "
            "be lost",
            rate / 1e6, unsigned(nch));
     return WIRE_CS8;
@@ -144,6 +121,120 @@ bool stats_value(const std::string &line, const char *key, unsigned long long &v
     return false;
 }
 
+struct Ctrl::Impl
+{
+    explicit Impl(IoLoop &i) : io(i)
+    {
+    }
+
+    IoLoop &io;
+    uv_tcp_t tcp;
+    bool opened = false;  // tcp is initialised
+    bool eof = false;     // the board has closed the connection
+    std::function<void()> hung_up;
+    uint32_t peer = 0;
+    std::string in;  // received but not consumed yet
+    char chunk[512];
+
+    uv_stream_t *stream()
+    {
+        return reinterpret_cast<uv_stream_t *>(&tcp);
+    }
+
+    // 0 or an error of libuv
+    int connect(const struct sockaddr *a, const clk::time_point &deadline)
+    {
+        int r = uv_tcp_init(io.uv(), &tcp);
+        if (r != 0)
+            return r;
+        tcp.data = this;
+        opened = true;
+        eof = false;
+
+        constexpr int IN_PROGRESS = 1;
+        int status = IN_PROGRESS;
+        uv_connect_t req;
+        req.data = &status;
+        r = uv_tcp_connect(&req, &tcp, a, [](uv_connect_t *q, int s) {
+            if (s != UV_ECANCELED)
+                *static_cast<int *>(q->data) = s;
+        });
+        if (r == 0 && io.pump(deadline, [&status] { return status != IN_PROGRESS; }))
+            r = status;
+        else if (r == 0)
+            r = UV_ETIMEDOUT;
+        if (r != 0)
+        {
+            close();  // ends the request, which uses local variables
+            return r;
+        }
+        uv_tcp_nodelay(&tcp, 1);
+        uv_tcp_keepalive(&tcp, 1, 10);  // the board may go away without a word
+        peer = ntohl(reinterpret_cast<const struct sockaddr_in *>(a)->sin_addr.s_addr);
+        return uv_read_start(
+            stream(),
+            [](uv_handle_t *h, size_t, uv_buf_t *b) {
+                Impl *const self = static_cast<Impl *>(h->data);
+                *b = uv_buf_init(self->chunk, sizeof(self->chunk));
+            },
+            [](uv_stream_t *s, ssize_t n, const uv_buf_t *b) {
+                static_cast<Impl *>(s->data)->on_read(n, b->base);
+            });
+    }
+
+    void close()
+    {
+        if (opened)
+            io.close(reinterpret_cast<uv_handle_t *>(&tcp));
+        opened = false;
+        hung_up = nullptr;
+        in.clear();
+    }
+
+    void on_read(const ssize_t n, const char *data)
+    {
+        if (n > 0)
+            in.append(data, size_t(n));
+        if (n < 0)
+        {
+            uv_read_stop(stream());
+            eof = true;
+        }
+        if (hung_up)
+            report();
+    }
+
+    // while the I/O thread runs
+    void report()
+    {
+        std::string line;
+        while (pop_line(line))
+            logmsg(IQNET_LOG_WARNING, "iqnet board: %s", line.c_str());
+        if (!eof)
+            return;
+        logmsg(IQNET_LOG_ERROR, "iqnet: control connection to %s closed, stream stopped by board",
+               addr_str(peer).c_str());
+        hung_up();
+    }
+
+    // one complete line, without "\r\n"
+    bool pop_line(std::string &line)
+    {
+        const size_t nl = in.find('\n');
+        if (nl == std::string::npos)
+            return false;
+        line = in.substr(0, nl);
+        in.erase(0, nl + 1);
+        if (!line.empty() && line[line.size() - 1] == '\r')
+            line.resize(line.size() - 1);
+        return true;
+    }
+};
+
+Ctrl::Ctrl(IoLoop &io) : impl(new Impl(io))
+{
+}
+
 Ctrl::~Ctrl()
 {
     close();
@@ -151,10 +242,7 @@ Ctrl::~Ctrl()
 
 void Ctrl::close()
 {
-    if (fd >= 0)
-        ::close(fd);
-    fd = -1;
-    in.clear();
+    impl->close();
 }
 
 // IPv4 only: the board sends UDP to the IPv4 TCP peer
@@ -168,168 +256,77 @@ bool Ctrl::open(const NetConfig &cfg, std::string &err)
     memset(&hints, 0, sizeof(hints));
     hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_STREAM;
-    struct addrinfo *res = nullptr;
     const std::string port = std::to_string(cfg.ctrl_port);
-    const int rc = getaddrinfo(cfg.host.c_str(), port.c_str(), &hints, &res);
-    if (rc != 0)
+    // without a callback the call is synchronous; with one libuv would start threads that never
+    // end
+    uv_getaddrinfo_t dns;
+    int r = uv_getaddrinfo(impl->io.uv(), &dns, nullptr, cfg.host.c_str(), port.c_str(), &hints);
+    if (r != 0)
     {
-        err = "cannot resolve " + cfg.host + ": " + gai_strerror(rc);
+        err = "cannot resolve " + cfg.host + ": " + uv_strerror(r);
         return false;
     }
-
-    for (const struct addrinfo *ai = res; ai != nullptr; ai = ai->ai_next)
+    r = UV_EAI_NONAME;
+    for (const struct addrinfo *ai = dns.addrinfo; ai != nullptr && r != 0; ai = ai->ai_next)
     {
-        const in_addr a = ((const struct sockaddr_in *)ai->ai_addr)->sin_addr;
-        fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-        if (fd < 0)
-        {
-            err = std::string("socket: ") + strerror(errno);
-            continue;
-        }
-        set_cloexec(fd);
-        const int fl = fcntl(fd, F_GETFL);
-        fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-
-        int r = connect(fd, ai->ai_addr, ai->ai_addrlen);
-        if (r != 0 && errno == EINPROGRESS)
-        {
-            struct pollfd p = {fd, POLLOUT, 0};
-            r = poll(&p, 1, ms_until(deadline));
-            if (r == 0)
-            {
-                errno = ETIMEDOUT;
-                r = -1;
-            }
-            else if (r > 0)
-            {
-                int e = 0;
-                socklen_t l = sizeof(e);
-                getsockopt(fd, SOL_SOCKET, SO_ERROR, &e, &l);
-                errno = e;
-                r = e == 0 ? 0 : -1;
-            }
-        }
-        if (r == 0)
-        {
-            fcntl(fd, F_SETFL, fl);
-            const int one = 1;
-            setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-#ifdef SO_NOSIGPIPE
-            setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
-#endif
-            peer = a;
-            break;
-        }
-        err = "connect " + addr_str(a) + ":" + port + ": " + strerror(errno);
-        close();
+        r = impl->connect(ai->ai_addr, deadline);
+        const uint32_t address =
+            ntohl(reinterpret_cast<const struct sockaddr_in *>(ai->ai_addr)->sin_addr.s_addr);
+        if (r != 0)
+            err = "connect " + addr_str(address) + ":" + port + ": " + uv_strerror(r);
+        else
+            peer = address;
     }
-    freeaddrinfo(res);
-    return fd >= 0;
+    uv_freeaddrinfo(dns.addrinfo);
+    return r == 0;
 }
 
+bool Ctrl::is_open() const
+{
+    return impl->opened && !impl->eof;
+}
+
+// A command is far smaller than the socket buffer, so a part of it counts as a failure.
 bool Ctrl::send_all(const std::string &s)
 {
-    size_t off = 0;
-    while (off < s.size())
-    {
-        const ssize_t r = ::send(fd, s.data() + off, s.size() - off, MSG_NOSIGNAL);
-        if (r < 0 && errno == EINTR)
-            continue;
-        if (r <= 0)
-            return false;
-        off += size_t(r);
-    }
-    return true;
-}
-
-// one complete line, without "\r\n"
-bool Ctrl::pop_line(std::string &line)
-{
-    const size_t nl = in.find('\n');
-    if (nl == std::string::npos)
+    if (!is_open())
         return false;
-    line = in.substr(0, nl);
-    in.erase(0, nl + 1);
-    if (!line.empty() && line[line.size() - 1] == '\r')
-        line.resize(line.size() - 1);
-    return true;
+#ifdef _WIN32
+    const uv_buf_t b = uv_buf_init(const_cast<char *>(s.data()), unsigned(s.size()));
+    return uv_try_write(impl->stream(), &b, 1) == int(s.size());
+#else
+    // libuv uses write(): if the board has closed the connection, SIGPIPE ends the application
+    uv_os_fd_t fd;
+    return uv_fileno(reinterpret_cast<uv_handle_t *>(&impl->tcp), &fd) == 0 &&
+           ::send(fd, s.data(), s.size(), MSG_NOSIGNAL) == ssize_t(s.size());
+#endif
 }
 
 bool Ctrl::read_line(const int timeout_ms, std::string &line)
 {
-    const clk::time_point deadline = clk::now() + std::chrono::milliseconds(timeout_ms);
-    while (!pop_line(line))
-    {
-        if (fd < 0)
-            return false;
-        struct pollfd p = {fd, POLLIN, 0};
-        const int r = poll(&p, 1, ms_until(deadline));
-        if (r < 0 && errno == EINTR)
-            continue;
-        if (r <= 0)
-            return false;
-        char tmp[512];
-        const ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
-        if (n < 0 && errno == EINTR)
-            continue;
-        if (n <= 0)
-            return false;
-        in.append(tmp, size_t(n));
-    }
-    return true;
-}
-
-bool Ctrl::service()
-{
-    char tmp[512];
-    const ssize_t n = ::recv(fd, tmp, sizeof(tmp), MSG_DONTWAIT);
-    if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
-    {
-        logmsg(IQNET_LOG_ERROR, "iqnet: control connection to %s closed, stream stopped by board",
-               addr_str(peer).c_str());
-        close();
+    Impl &m = *impl;
+    if (!m.opened)
         return false;
-    }
-    if (n > 0)
-    {
-        in.append(tmp, size_t(n));
-        std::string line;
-        while (pop_line(line))
-            logmsg(IQNET_LOG_WARNING, "iqnet board: %s", line.c_str());
-    }
-    return true;
+    m.io.pump(clk::now() + std::chrono::milliseconds(timeout_ms),
+              [&m] { return m.eof || m.in.find('\n') != std::string::npos; });
+    return m.pop_line(line);
 }
 
-Wake::Wake()
+void Ctrl::monitor(const std::function<void()> &hung_up)
 {
-    if (pipe(fds) != 0)
-        throw Error(IQNET_ERR_INTERNAL, std::string("iqnet: pipe: ") + strerror(errno));
-    for (const int fd : fds)
-    {
-        set_cloexec(fd);
-        fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
-    }
+    impl->hung_up = hung_up;
+    if (hung_up)
+        impl->report();  // what has come before
 }
 
-Wake::~Wake()
+uint32_t Ctrl::local_address() const
 {
-    ::close(fds[0]);
-    ::close(fds[1]);
-}
-
-void Wake::set()
-{
-    // a full pipe is as good as one more byte: the reading end is readable
-    const ssize_t r = write(fds[1], "", 1);
-    (void)r;
-}
-
-void Wake::clear()
-{
-    char tmp[16];
-    while (read(fds[0], tmp, sizeof(tmp)) > 0)
-    {
-    }
+    struct sockaddr_in a;
+    int len = sizeof(a);
+    if (!impl->opened ||
+        uv_tcp_getsockname(&impl->tcp, reinterpret_cast<struct sockaddr *>(&a), &len) != 0)
+        return 0;
+    return ntohl(a.sin_addr.s_addr);
 }
 
 // Board address for the iqnet control/data connection: the host part of an
@@ -355,7 +352,8 @@ bool query_caps(const NetConfig &cfg, Caps &caps, std::string &err)
     caps = Caps();
     const clk::time_point deadline =
         clk::now() + std::chrono::milliseconds(cfg.connect_timeout_ms);
-    Ctrl ctrl;
+    IoLoop io;
+    Ctrl ctrl(io);
     if (!ctrl.open(cfg, err))
     {
         err += " (is iqnetd running on the board?)";
@@ -369,10 +367,15 @@ bool query_caps(const NetConfig &cfg, Caps &caps, std::string &err)
     ctrl.send_all("CAPS\n");
     if (!ctrl.read_line(ms_until(deadline), line) || line.compare(0, 8, "ERR busy") == 0)
     {
+        // the refusal is lost if it has not been read when the connection breaks; on Windows this
+        // is likely
+        const bool closed = !ctrl.is_open();
         err = addr_str(ctrl.peer) +
-              (line.empty() ? " does not answer CAPS: it serves another connection, or its "
-                              "firmware is too old"
-                            : " has no free control connection: " + line);
+              (!line.empty() ? " has no free control connection: " + line
+               : closed      ? " closed the connection at once: probably all its control "
+                               "connections are in use (ERR busy)"
+                             : " does not answer CAPS: it serves another connection, or its "
+                               "firmware is too old");
         return false;
     }
     if (line.compare(0, 5, "CAPS ") != 0)

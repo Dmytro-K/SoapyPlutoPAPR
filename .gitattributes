@@ -1,0 +1,2 @@
+# scripts of Windows users, whatever core.autocrlf says
+*.sh text eol=lf

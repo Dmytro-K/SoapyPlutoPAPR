@@ -24,22 +24,29 @@ static Direction opposite(const Direction dir)
     return dir == DIR_RX ? DIR_TX : DIR_RX;
 }
 
-// One context per URI and process: a USB device cannot be opened twice. The last user closes it.
-static std::shared_ptr<iio_context> open_context(const IioApi &api, const std::string &uri)
+static std::mutex contexts_mutex;
+
+void SharedContext::open(const IioApi &api, const std::string &uri)
 {
-    static std::mutex mutex;
-    static std::map<std::string, std::weak_ptr<iio_context>> open;
-    std::lock_guard<std::mutex> lock(mutex);
-    std::shared_ptr<iio_context> ctx = open[uri].lock();
+    static std::map<std::string, std::weak_ptr<iio_context>> contexts;
+    std::lock_guard<std::mutex> lock(contexts_mutex);
+    ctx = contexts[uri].lock();
     if (ctx)
-        return ctx;
+        return;
     iio_context *const c =
         uri.empty() ? api.create_default_context() : api.create_context_from_uri(uri.c_str());
     if (c == nullptr)
         throw Error(IQNET_ERR_CONNECT, "no device context found");
     ctx.reset(c, api.context_destroy);
-    open[uri] = ctx;
-    return ctx;
+    contexts[uri] = ctx;
+}
+
+SharedContext::~SharedContext()
+{
+    // A pointer that nobody owns any more does not mean that the context is closed already. So the
+    // last owner goes while open() cannot look.
+    std::lock_guard<std::mutex> lock(contexts_mutex);
+    ctx.reset();
 }
 
 Radio::Radio(const std::string &uri)
@@ -51,7 +58,7 @@ Radio::Radio(const std::string &uri)
     for (std::atomic<unsigned> &factor : factors)
         factor = 1;
 
-    ctx = open_context(*api, uri);
+    ctx.open(*api, uri);
     phy = api->context_find_device(ctx.get(), "ad9361-phy");
     ports[DIR_RX] = api->context_find_device(ctx.get(), "cf-ad9361-lpc");
     ports[DIR_TX] = api->context_find_device(ctx.get(), "cf-ad9361-dds-core-lpc");
@@ -153,7 +160,7 @@ int Radio::select_port(const Direction dir)
 int Radio::set_antenna(const Direction dir, const char *name)
 {
     std::lock_guard<std::mutex> lock(attr_mutex[dir]);
-    const ssize_t r = api->channel_attr_write(phy_channel(dir, 0), "rf_port_select", name);
+    const ptrdiff_t r = api->channel_attr_write(phy_channel(dir, 0), "rf_port_select", name);
     return r < 0 ? int(r) : 0;
 }
 
@@ -179,6 +186,15 @@ int Radio::power_lo(const Direction dir, const bool on)
     std::lock_guard<std::mutex> lock(attr_mutex[dir]);
     return api->channel_attr_write_bool(api->device_find_channel(phy, lo_channel(dir), true),
                                         "powerdown", !on);
+}
+
+bool Radio::lo_is_on(const Direction dir) const
+{
+    std::lock_guard<std::mutex> lock(attr_mutex[dir]);
+    long long off = 1;
+    return api->channel_attr_read_longlong(api->device_find_channel(phy, lo_channel(dir), true),
+                                           "powerdown", &off) == 0 &&
+           off == 0;
 }
 
 // attr_mutex is held
@@ -252,7 +268,7 @@ int Radio::set_agc(const size_t channel, const int mode)
         throw Error(IQNET_ERR_INVALID, "invalid AGC mode " + std::to_string(mode));
     iio_channel *const chn = phy_channel(DIR_RX, channel);
     std::lock_guard<std::mutex> lock(attr_mutex[DIR_RX]);
-    const ssize_t r = api->channel_attr_write(chn, "gain_control_mode", AGC_MODES[mode]);
+    const ptrdiff_t r = api->channel_attr_write(chn, "gain_control_mode", AGC_MODES[mode]);
     return r < 0 ? int(r) : 0;
 }
 
@@ -261,7 +277,7 @@ int Radio::get_agc(const size_t channel, int &mode) const
     const iio_channel *const chn = phy_channel(DIR_RX, channel);
     char text[64] = "";
     std::lock_guard<std::mutex> lock(attr_mutex[DIR_RX]);
-    const ssize_t r = api->channel_attr_read(chn, "gain_control_mode", text, sizeof(text) - 1);
+    const ptrdiff_t r = api->channel_attr_read(chn, "gain_control_mode", text, sizeof(text) - 1);
     if (r < 0)
         return int(r);
     const std::string name(text, strcspn(text, " \r\n"));

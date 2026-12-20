@@ -3,7 +3,6 @@
 
 #include "common.hpp"
 
-#include <cstdlib>
 #include <mutex>
 #include <uv.h>
 #include <vector>
@@ -55,10 +54,10 @@ static bool open_library(uv_lib_t &lib, const char *const (&names)[N], const cha
                          std::string &err)
 {
     std::vector<std::string> list;
-    const char *const override = getenv(env);
-    if (override != nullptr && *override != 0)
+    const std::string given = environment(env);
+    if (!given.empty())
     {
-        list.push_back(override);
+        list.push_back(given);
     }
     else
     {
@@ -75,7 +74,12 @@ static bool open_library(uv_lib_t &lib, const char *const (&names)[N], const cha
         if (uv_dlopen(name.c_str(), &lib) == 0)
             return true;
         if (err.empty())
+        {
             err = uv_dlerror(&lib);
+#ifdef _WIN32  // there the text ends a line and does not say which file
+            err = name + ": " + err.substr(0, err.find_last_not_of("\r\n ") + 1);
+#endif
+        }
         uv_dlclose(&lib);
     }
     return false;

@@ -15,15 +15,12 @@
 #include <map>
 #include <random>
 #include <set>
-#include <sys/socket.h>
 #include <thread>
-#include <unistd.h>
 
 typedef std::chrono::steady_clock tclk;
 typedef std::unique_ptr<SoapyPlutoSDR> Dev;
 
-// several copies of the test may run at once
-static const std::string RX_PORT = std::to_string(20000 + getpid() % 10000);
+static const std::string RX_PORT = std::to_string(free_udp_port());
 
 static int failures = 0;
 static std::string context;
@@ -516,20 +513,12 @@ static void test_rx_cs12_sync()
         const Dev dev = open_device(udp_args(board));
         SoapySDR::Stream *s = dev->setupStream(SOAPY_SDR_RX, SOAPY_SDR_CS16);
         CHECK(dev->activateStream(s) == 0);
-        const int fd = socket(AF_INET, SOCK_DGRAM, 0);
-        sockaddr_in a;
-        memset(&a, 0, sizeof(a));
-        a.sin_family = AF_INET;
-        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK + 1);
-        CHECK(bind(fd, (const sockaddr *)&a, sizeof(a)) == 0);
-        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        a.sin_port = htons(uint16_t(std::stoi(RX_PORT)));
+        const Socket other = udp_socket(LOOPBACK + 1);
         const Cs12Stream x = {1, 3, {0, 0}, SIZE_MAX, SIZE_MAX};
         const std::vector<uint8_t> d = x.datagram(0, 1440);
-        CHECK(sendto(fd, d.data(), d.size(), 0, (const sockaddr *)&a, sizeof(a)) ==
-              ssize_t(d.size()));
+        CHECK(udp_send(other, uint16_t(std::stoi(RX_PORT)), d.data(), d.size()));
         CHECK(read_all(*dev, s, SOAPY_SDR_CS16, 1).samples == 0);
-        close(fd);
+        close_socket(other);
         dev->closeStream(s);
     }
     printf("rx cs12 sync and bad datagrams\n");
@@ -866,13 +855,18 @@ static void test_tx_window()
         context = "tx small datagrams " + std::to_string(payload);
         BoardOptions o;
         o.tx_byte_rate = 4e6;
-        o.tx_idle_start = 0.5;  // a low sample rate
+#ifdef _WIN32
+        const double idle_start = 2;  // 17000 datagrams one by one take their time
+#else
+        const double idle_start = 0.5;
+#endif
+        o.tx_idle_start = idle_start;  // a low sample rate
         TxSetup x(o, "tezuka_format=CS16,tezuka_udp_payload=" + std::to_string(payload));
         const size_t n = 100000;
         const TxSignal t = make_tx(SOAPY_SDR_CS16, REF_CS16, 1, n, 15);
         const tclk::time_point begin = tclk::now();
         CHECK(write_all(*x.dev, x.s, t, SOAPY_SDR_CS16, true, 20000) == n);
-        CHECK(seconds_since(begin) < 0.45);
+        CHECK(seconds_since(begin) < 0.9 * idle_start);
         x.dev->deactivateStream(x.s);
         const TxResult r = x.board.tx_result();
         check_bytes(r.data, tx_expected(t, REF_CS16, payload));
@@ -1441,6 +1435,25 @@ static void test_capabilities()
         SoapySDR::Stream *rx = dev->setupStream(SOAPY_SDR_RX, SOAPY_SDR_CS16);
         CHECK(dev->activateStream(tx) == SOAPY_SDR_STREAM_ERROR);
         CHECK(dev->activateStream(rx) == SOAPY_SDR_STREAM_ERROR);
+        // the local oscillators belong to the program that streams
+        dev->closeStream(tx);
+        dev->closeStream(rx);
+        for (const char *lo : {"altvoltage0", "altvoltage1"})
+            CHECK(fake_iio.attr("ad9361-phy", lo, true, "powerdown") == "0");
+    }
+    {
+        context = "not busy";
+        BoardOptions o;
+        FakeBoard board(o);
+        const Dev dev = open_device(udp_args(board));
+        for (const int direction : {SOAPY_SDR_TX, SOAPY_SDR_RX})
+        {
+            SoapySDR::Stream *s = dev->setupStream(direction, SOAPY_SDR_CS16);
+            CHECK(dev->activateStream(s) == 0);
+            dev->closeStream(s);
+        }
+        for (const char *lo : {"altvoltage0", "altvoltage1"})
+            CHECK(fake_iio.attr("ad9361-phy", lo, true, "powerdown") == "1");
     }
     {
         context = "no free control connection";
@@ -1533,6 +1546,24 @@ static void test_radio_defaults()
     printf("radio defaults and bandwidth\n");
 }
 
+// One thread closes a USB device while another opens it
+static void test_shared_context()
+{
+    context = "shared context";
+    fake_iio.reset();
+    std::atomic<int> failed(0);
+    const auto open_often = [&] {
+        for (int k = 0; k < 100; k++)
+            if (!error_of([] { Radio radio("usb:1.2.5"); }).empty())
+                failed++;
+    };
+    std::thread other(open_often);
+    open_often();
+    other.join();
+    CHECK(failed == 0);
+    printf("shared context\n");
+}
+
 int main(int argc, char **argv)
 {
     // the tests provoke warnings and errors on purpose
@@ -1541,6 +1572,7 @@ int main(int argc, char **argv)
     test_sample_rate();
     test_capabilities();
     test_radio_defaults();
+    test_shared_context();
     test_tx_iio();
     test_rx_iio();
     test_rx_udp();

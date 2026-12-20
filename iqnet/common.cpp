@@ -5,6 +5,8 @@
 #include <cstdarg>
 #include <cstdio>
 #include <mutex>
+#include <uv.h>
+#include <vector>
 
 namespace iqnet
 {
@@ -37,6 +39,21 @@ void logmsg(const int level, const char *format, ...)
         log_fn(level, text, log_user);
     else
         fprintf(stderr, "%s\n", text);
+}
+
+// getenv() of Windows knows only the code page of the user and a copy of the environment made by
+// the C runtime
+std::string environment(const char *name)
+{
+    std::vector<char> value(256);
+    size_t size = value.size();
+    int r = uv_os_getenv(name, value.data(), &size);
+    if (r == UV_ENOBUFS)
+    {
+        value.resize(size);
+        r = uv_os_getenv(name, value.data(), &size);
+    }
+    return r == 0 ? std::string(value.data(), size) : "";
 }
 
 }  // namespace iqnet

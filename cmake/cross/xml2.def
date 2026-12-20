@@ -1,0 +1,11 @@
+; what the import library for a cross build needs, see build-deps.sh
+LIBRARY libxml2-16.dll
+EXPORTS
+xmlCleanupParser
+xmlDocGetRootElement
+xmlFreeDoc
+xmlMemoryDump
+xmlReadFile
+xmlReadMemory
+xmlFree DATA
+xmlCheckVersion

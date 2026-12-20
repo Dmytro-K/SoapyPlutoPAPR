@@ -5,19 +5,24 @@ Run by fake_board_server, see CMakeLists.txt:
     fake_board_server --tx-file FILE -- python3 test_iqnet.py <libiqnet> FILE
 """
 import ctypes as C
+import errno
 import os
 import socket
 import sys
 import threading
 import time
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:
+    print("skipped: no numpy for", sys.executable)
+    sys.exit(77)
 
 TX, RX = 0, 1
 CF32, CS16, CS12, CS8 = range(4)  # formats; the wire formats are CS16 = 0, CS12 = 1, CS8 = 2
 WIRE_CS16, WIRE_CS12, WIRE_CS8, WIRE_AUTO = range(4)
 TIMEOUT, STREAM, OVERFLOW, NOT_SUPPORTED = -1, -2, -4, -5
-INVALID, CONNECT, BUSY, NO_LIBIIO = -20, -21, -23, -24
+INVALID, CONNECT, BUSY, NO_LIBIIO, RADIO = -20, -21, -23, -24, -25
 NO_RADIO, RADIO_OPTIONAL, ANY_PORT = 1, 2, 4
 END_BURST = 1
 PORT = int(os.environ["IQNET_TEST_PORT"])
@@ -172,6 +177,50 @@ def test_open_writes_nothing():
     lib.iqnet_close(dev)
 
 
+def test_scan():
+    scan = C.c_void_p()
+    assert lib.iqnet_scan_create(C.byref(scan)) == 1
+    lib.iqnet_scan_free(scan)
+    for error, code, text in (("-26", RADIO, b"-26"), ("none", RADIO, b"cannot search"),
+                              (str(-errno.ENODEV), NOT_SUPPORTED, b"cannot search"),
+                              ("0", 0, None)):
+        os.environ["FAKE_IIO_SCAN"] = error
+        r = lib.iqnet_scan_create(C.byref(scan))
+        assert r == code, (error, r)
+        assert text is None or text in lib.iqnet_last_error() and not scan
+    lib.iqnet_scan_free(scan)
+    del os.environ["FAKE_IIO_SCAN"]
+
+
+def test_second_program(dev):
+    """A start that fails must not turn off the radio of the program that streams."""
+    def lo_is_on(direction):
+        name = "altvoltage0" if direction == RX else "altvoltage1"
+        return radio_state()["ad9361-phy|%s|out|powerdown" % name] == "0"
+
+    a = np.zeros((1000, 2), np.float32)
+    r, other = open_device(tx_start_level=1 << 30)
+    check(r)
+    set_rate(dev, RX, 1e6)
+    check(lib.iqnet_rx_start(dev, stream()))
+    check(lib.iqnet_tx_start(dev, stream()))
+    assert lib.iqnet_rx_start(other, stream()) == BUSY and lo_is_on(RX)
+    assert lib.iqnet_tx_start(other, stream()) == BUSY and lo_is_on(TX)
+    check(lib.iqnet_rx_read(dev, pointers(a), 1000, 1000, 1000))
+    # Another error, and the oscillator was on
+    fake("HANGUP")
+    end = time.monotonic() + 3
+    while tx_stats(dev).running:
+        assert time.monotonic() < end
+    assert lib.iqnet_tx_start(other, stream()) == INVALID and lo_is_on(TX)
+    check(lib.iqnet_rx_stop(dev))
+    check(lib.iqnet_tx_stop(dev, 1))
+    assert not lo_is_on(RX) and not lo_is_on(TX)
+    # and it was off
+    assert lib.iqnet_tx_start(other, stream()) == INVALID and not lo_is_on(TX)
+    lib.iqnet_close(other)
+
+
 def test_bandwidth(dev):
     def bandwidths():
         return [get(lib.iqnet_get_bandwidth, dev, d) for d in (RX, TX)]
@@ -228,7 +277,7 @@ def test_wire_auto(dev):
         assert wires(rate, channels) == (wire, wire), (rate, channels, wire)
     assert not any("do not fit" in t for _, t in log)
     assert wires(58.6e6, 1) == (WIRE_CS8, WIRE_CS8)
-    assert sum(level == 4 and "do not fit" in t for level, t in log) == 2
+    assert sum(level == 4 and "do not fit" in t and "may be lost" in t for level, t in log) == 2
 
     r, jumbo = open_device(payload=8952)  # 30.67 MSPS
     check(r)
@@ -388,8 +437,10 @@ def test_struct_size(dev):
 
 test_open_without_radio()
 test_open_writes_nothing()
+test_scan()
 r, device = open_device()
 check(r)
+test_second_program(device)
 test_bandwidth(device)
 test_wire_auto(device)
 test_rx_data(device)

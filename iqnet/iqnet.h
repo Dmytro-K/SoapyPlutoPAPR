@@ -14,12 +14,14 @@
  *     not used to 0, which always means "default". Members are only ever added at the end, so a
  *     program and a library of different versions understand each other.
  *   - A device may be used from several threads at the same time: one reader of RX, one writer of
- *     TX, and any of them for control and stop. stop wakes a blocked read or write. Only
- *     iqnet_close() must be the last call.
+ *     TX, and any of them for control and stop. stop wakes a blocked read or write, but if the
+ *     board does not answer, this read or write may return only together with stop, whatever its
+ *     timeout is. Only iqnet_close() must be the last call.
  *   - No exceptions, FILE or memory cross the interface: what the library allocates, the library
  *     frees. So the caller may use another compiler and another C runtime.
- *   - Blocking calls must not be made on a GUI thread: open and scan take seconds if the board
- *     does not answer.
+ *   - Blocking calls must not be made on a GUI thread: open, scan, start, stop and close take
+ *     seconds if the board does not answer. For stop and close this is about 1 s per stream, and
+ *     more with radio control, as libiio has a timeout of its own.
  *   - If the board ends a stream (its service stops, the cable is pulled out, the control
  *     connection breaks), reading returns what has arrived, and then every read or write returns
  *     IQNET_ERR_STREAM. The stream still counts as started: call iqnet_rx_stop() or
@@ -68,7 +70,8 @@ IQNET_API uint32_t IQNET_CALL iqnet_api_version(void);
 #define IQNET_ERR_INVALID (-20)      /* argument out of range */
 #define IQNET_ERR_CONNECT (-21)      /* no connection to iqnetd or iiod of the board */
 #define IQNET_ERR_BOARD (-22)        /* the board refused the request */
-#define IQNET_ERR_BUSY (-23)         /* started already, here or by another program */
+#define IQNET_ERR_BUSY (-23)         /* started already, here or by another program, or the local
+                                        UDP port is in use */
 #define IQNET_ERR_NO_LIBIIO (-24)    /* libiio 0.x is not installed */
 #define IQNET_ERR_RADIO (-25)        /* reading or writing an AD9361 setting failed */
 #define IQNET_ERR_INTERNAL (-99)
@@ -115,7 +118,9 @@ typedef struct iqnet_device_info
 
 /**
  * Look for boards in the local network (mDNS, through libiio); takes a second or more.
- * @return number of boards, or an error. *scan has to be freed unless this is an error.
+ * @return number of boards, or an error if the search was not possible: IQNET_ERR_RADIO, or
+ *         IQNET_ERR_NOT_SUPPORTED if libiio was built without it. *scan has to be freed unless
+ *         this is an error.
  */
 IQNET_API int IQNET_CALL iqnet_scan_create(iqnet_scan **scan);
 IQNET_API int IQNET_CALL iqnet_scan_get(const iqnet_scan *scan, uint32_t index,
@@ -276,7 +281,8 @@ typedef struct iqnet_stream_config
 } iqnet_stream_config;
 
 /**
- * Start RX. Selects the RF port of the board (A_BALANCED) and turns the local oscillator on.
+ * Start RX. Selects the RF port of the board (A_BALANCED) and turns the local oscillator on. If
+ * this fails, the oscillator is as before; with IQNET_ERR_BUSY it stays on for the other program.
  * @param config NULL = CF32, wire CS16, channel A
  */
 IQNET_API int IQNET_CALL iqnet_rx_start(iqnet_device *device, const iqnet_stream_config *config);
@@ -326,7 +332,7 @@ IQNET_API int IQNET_CALL iqnet_rx_get_stats(iqnet_device *device, iqnet_rx_stats
 
 /**
  * Start TX. Selects the RF port of the board (A) and turns the local oscillator on: the board
- * radiates its leakage from here on.
+ * radiates its leakage from here on. After an error as with iqnet_rx_start().
  * @param config NULL = CF32, wire CS16, channel A
  */
 IQNET_API int IQNET_CALL iqnet_tx_start(iqnet_device *device, const iqnet_stream_config *config);
@@ -346,8 +352,7 @@ IQNET_API int IQNET_CALL iqnet_tx_write(iqnet_device *device, const void *const 
 
 /**
  * @return IQNET_ERR_UNDERFLOW once per underflow, IQNET_ERR_TIMEOUT if there was none,
- *         IQNET_ERR_STREAM if TX is not running or iqnet_tx_write() has found that the board
- *         ended it
+ *         IQNET_ERR_STREAM if TX is not running or the board has ended it
  */
 IQNET_API int IQNET_CALL iqnet_tx_wait_event(iqnet_device *device, int32_t timeout_ms);
 

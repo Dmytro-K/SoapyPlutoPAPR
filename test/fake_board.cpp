@@ -3,24 +3,14 @@
 #include "iqnet/iqnet_proto.h"
 
 #include <algorithm>
-#include <arpa/inet.h>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <poll.h>
 #include <random>
 #include <sstream>
 #include <stdexcept>
-#include <sys/socket.h>
-#include <sys/uio.h>
-#include <time.h>
-#include <unistd.h>
-
-#if defined(__linux__) && !defined(UDP_SEGMENT)
-#define UDP_SEGMENT 103
-#endif
 
 // ------------------------------------------------------------ reference wire encoding
 
@@ -149,25 +139,6 @@ static uint64_t le(const uint8_t *p, const int bytes)
     return v;
 }
 
-static sockaddr_in loopback(const uint16_t port)
-{
-    sockaddr_in a;
-    memset(&a, 0, sizeof(a));
-    a.sin_family = AF_INET;
-    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    a.sin_port = htons(port);
-    return a;
-}
-
-static uint16_t bind_loopback(const int fd, const uint16_t port = 0)
-{
-    sockaddr_in a = loopback(port);
-    socklen_t len = sizeof(a);
-    if (bind(fd, (sockaddr *)&a, sizeof(a)) != 0 || getsockname(fd, (sockaddr *)&a, &len) != 0)
-        throw std::runtime_error("fake board: bind");
-    return ntohs(a.sin_port);
-}
-
 static bool has(const std::vector<size_t> &v, const size_t x)
 {
     return std::find(v.begin(), v.end(), x) != v.end();
@@ -187,12 +158,8 @@ static std::string option(const std::string &line, const std::string &key, const
 
 FakeBoard::FakeBoard(const BoardOptions &options) : opt(options)
 {
-    listen_fd = socket(AF_INET, SOCK_STREAM, 0);
-    const int one = 1;
-    setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    ctrl_port = bind_loopback(listen_fd, opt.port);
-    if (listen(listen_fd, 4) != 0)
-        throw std::runtime_error("fake board: listen");
+    listener = tcp_listen(opt.port);
+    ctrl_port = local_port(listener);
     server = std::thread(&FakeBoard::serve, this);
 }
 
@@ -202,7 +169,7 @@ FakeBoard::~FakeBoard()
     server.join();
     stop_rx();
     stop_tx();
-    close(listen_fd);
+    close_socket(listener);
 }
 
 std::vector<std::string> FakeBoard::commands()
@@ -222,25 +189,25 @@ void FakeBoard::serve()
 {
     struct Conn
     {
-        int fd;
+        Socket socket;
         std::string in;
     };
     std::vector<Conn> conns;
     int refused = 0;
     auto hang_up = [&](const size_t k) {
-        if (rx_owner == conns[k].fd)
+        if (rx_owner == conns[k].socket)
             stop_rx();
-        if (tx_owner == conns[k].fd)
+        if (tx_owner == conns[k].socket)
             stop_tx();
-        close(conns[k].fd);
-        conns.erase(conns.begin() + long(k));
+        close_socket(conns[k].socket);
+        conns.erase(conns.begin() + ptrdiff_t(k));
     };
     while (!quit)
     {
-        std::vector<pollfd> fds(1, pollfd{listen_fd, POLLIN, 0});
+        std::vector<Socket> list(1, listener);
         for (const Conn &c : conns)
-            fds.push_back(pollfd{c.fd, POLLIN, 0});
-        poll(fds.data(), fds.size(), 2);
+            list.push_back(c.socket);
+        const std::vector<bool> ready = wait_readable(list, 2000);
         if (kick)
         {
             while (!conns.empty())
@@ -248,12 +215,17 @@ void FakeBoard::serve()
             kick = false;
             continue;
         }
+        if (silent)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            continue;
+        }
         for (size_t k = conns.size(); k-- > 0;)
         {
-            if (fds[k + 1].revents == 0)
+            if (!ready[k + 1])
                 continue;
             char tmp[256];
-            const ssize_t n = recv(conns[k].fd, tmp, sizeof(tmp), 0);
+            const ptrdiff_t n = tcp_receive(conns[k].socket, tmp, sizeof(tmp));
             if (n <= 0)
             {
                 hang_up(k);
@@ -265,23 +237,23 @@ void FakeBoard::serve()
             {
                 const std::string line = conns[k].in.substr(0, nl);
                 conns[k].in.erase(0, nl + 1);
-                const std::string reply = handle(line, conns[k].fd) + "\n";
-                if (send(conns[k].fd, reply.data(), reply.size(), MSG_NOSIGNAL) < 0)
+                const std::string reply = handle(line, conns[k].socket) + "\n";
+                if (!tcp_send(conns[k].socket, reply.data(), reply.size()))
                     break;
             }
         }
-        if (fds[0].revents != 0)
+        if (ready[0])
         {
-            const int fd = accept(listen_fd, nullptr, nullptr);
-            if (fd >= 0 && refused < opt.refuse)
+            const Socket conn = tcp_accept(listener);
+            if (conn != NO_SOCKET && refused < opt.refuse)
             {
                 refused++;
-                if (send(fd, "ERR busy\n", 9, MSG_NOSIGNAL) != 9)
+                if (!tcp_send(conn, "ERR busy\n", 9))
                     throw std::runtime_error("fake board: send");
-                close(fd);
+                close_socket(conn);
             }
-            else if (fd >= 0)
-                conns.push_back(Conn{fd, ""});
+            else if (conn != NO_SOCKET)
+                conns.push_back(Conn{conn, ""});
         }
     }
     while (!conns.empty())
@@ -308,7 +280,7 @@ std::string FakeBoard::fake_command(const std::string &line)
     return "OK";
 }
 
-std::string FakeBoard::handle(const std::string &line, const int conn)
+std::string FakeBoard::handle(const std::string &line, const Socket conn)
 {
     if (opt.on_command)
         opt.on_command(line);
@@ -346,7 +318,7 @@ std::string FakeBoard::handle(const std::string &line, const int conn)
             opt.rx_stream(wire, mask);  // let it be made before the stream starts
         rx_owner = conn;
         rx_on = true;
-        rx_lose = rx_skip = 0;
+        rx_lose = rx_skip = rx_bytes = 0;
         if (opt.rx_pattern != PATTERN_NONE)
             rx_thread = std::thread(&FakeBoard::rx_run_pattern, this, uint16_t(udp_port), payload,
                                     wire, mask, unsigned(std::stoul(option(line, "decim", "1"))));
@@ -366,10 +338,9 @@ std::string FakeBoard::handle(const std::string &line, const int conn)
     {
         if (opt.busy || tx_on)
             return "ERR busy";
-        tx_fd = socket(AF_INET, SOCK_DGRAM, 0);
-        const int buf = 4 << 20;
-        setsockopt(tx_fd, SOL_SOCKET, SO_RCVBUF, &buf, sizeof(buf));
-        const uint16_t port = bind_loopback(tx_fd);
+        tx_socket = udp_socket();
+        set_receive_buffer(tx_socket, 4 << 20);
+        const uint16_t port = local_port(tx_socket);
         {
             std::lock_guard<std::mutex> lock(mutex);
             tx = TxResult();
@@ -421,24 +392,23 @@ void FakeBoard::stop_rx()
     rx_on = false;
     if (rx_thread.joinable())
         rx_thread.join();
-    rx_owner = -1;
+    rx_owner = NO_SOCKET;
 }
 
 void FakeBoard::rx_run(const uint16_t port, const size_t payload, const RefWire wire,
                        const unsigned mask)
 {
-    const int fd = socket(AF_INET, SOCK_DGRAM, 0);
-    const sockaddr_in to = loopback(port);
+    const Socket s = udp_socket();
     for (size_t k = 0; k < opt.rx_raw.size() && rx_on; k++)
     {
         const std::vector<uint8_t> &r = opt.rx_raw[k];
-        sendto(fd, r.data(), r.size(), 0, (const sockaddr *)&to, sizeof(to));
+        udp_send(s, port, r.data(), r.size());
         if (k % 128 == 127)
-            std::this_thread::sleep_for(std::chrono::microseconds(250));
+            pause_us(250);
     }
     if (!opt.rx_stream)
     {
-        close(fd);
+        close_socket(s);
         return;
     }
     const std::vector<uint8_t> stream = opt.rx_stream(wire, mask);
@@ -467,15 +437,15 @@ void FakeBoard::rx_run(const uint16_t port, const size_t payload, const RefWire 
         le(&d[4], k, 4);
         le(&d[8], k * payload, 8);
         memcpy(&d[16], &stream[k * payload], payload);
-        sendto(fd, d.data(), d.size(), 0, (const sockaddr *)&to, sizeof(to));
+        udp_send(s, port, d.data(), d.size());
         burst += d.size();
         if (burst > (256 << 10))  // about 1 GB/s: the receive buffer may be small
         {
             burst = 0;
-            std::this_thread::sleep_for(std::chrono::microseconds(250));
+            pause_us(250);
         }
     }
-    close(fd);
+    close_socket(s);
 }
 
 namespace
@@ -555,48 +525,13 @@ private:
     uint64_t count = 0, data_units = 0;
 };
 
-// n datagrams of the same length that lie one behind the other
-void send_batch(const int fd, const sockaddr_in &to, uint8_t *data, const size_t stride,
-                const size_t n, const bool gso)
-{
-#ifdef __linux__
-    if (gso && n > 1)
-    {
-        iovec iov = {data, n * stride};
-        alignas(cmsghdr) char control[CMSG_SPACE(sizeof(uint16_t))] = {};
-        sockaddr_in name = to;
-        msghdr msg;
-        memset(&msg, 0, sizeof(msg));
-        msg.msg_name = &name;
-        msg.msg_namelen = sizeof(name);
-        msg.msg_iov = &iov;
-        msg.msg_iovlen = 1;
-        msg.msg_control = control;
-        msg.msg_controllen = sizeof(control);
-        cmsghdr *const c = CMSG_FIRSTHDR(&msg);
-        c->cmsg_level = IPPROTO_UDP;
-        c->cmsg_type = UDP_SEGMENT;
-        c->cmsg_len = CMSG_LEN(sizeof(uint16_t));
-        const uint16_t segment = uint16_t(stride);
-        memcpy(CMSG_DATA(c), &segment, sizeof(segment));
-        if (sendmsg(fd, &msg, 0) >= 0)
-            return;
-    }
-#else
-    (void)gso;
-#endif
-    for (size_t k = 0; k < n; k++)
-        sendto(fd, data + k * stride, stride, 0, (const sockaddr *)&to, sizeof(to));
-}
-
 }  // namespace
 
 void FakeBoard::rx_run_pattern(const uint16_t port, const size_t payload, const RefWire wire,
                                const unsigned mask, const unsigned decim)
 {
     typedef std::chrono::steady_clock clk;
-    const int fd = socket(AF_INET, SOCK_DGRAM, 0);
-    const sockaddr_in to = loopback(port);
+    const Socket s = udp_socket();
     const size_t stride = 16 + payload;
     const size_t batch = std::min<size_t>(64, 65000 / stride);
     std::vector<uint8_t> slab(batch * stride);
@@ -607,6 +542,12 @@ void FakeBoard::rx_run_pattern(const uint16_t port, const size_t payload, const 
                               : UINT64_MAX;
     uint64_t number = 0, offset = 0;
     uint32_t seq = 0;
+#ifdef _WIN32
+    constexpr unsigned BATCHES = 4;  // the shortest pause is 0.5 ms, and a socket buffer is large
+#else
+    constexpr unsigned BATCHES = 1;
+#endif
+    unsigned burst = 0;
     double due = 0;  // bytes that should have left already
     clk::time_point before = clk::now();
     while (rx_on && number < last)
@@ -644,13 +585,19 @@ void FakeBoard::rx_run_pattern(const uint16_t port, const size_t payload, const 
             le(d + 8, at, 8);
             n++;
         }
-        if (n != 0)
-            send_batch(fd, to, slab.data(), stride, n, opt.rx_gso);
+        if (n < 2 || !opt.rx_gso || !udp_send_split(s, port, slab.data(), n * stride, stride))
+            for (size_t k = 0; k < n; k++)
+                udp_send(s, port, &slab[k * stride], stride);
+        rx_bytes += n * stride;
         // also after a full batch: what was missed is caught up with, but not in one burst
         // that no socket buffer can hold
-        std::this_thread::sleep_for(std::chrono::microseconds(made == batch ? 50 : 200));
+        burst = made == batch ? burst + 1 : 0;
+        if (burst == BATCHES)
+            burst = 0;
+        if (burst == 0)
+            pause_us(made == batch ? 50 : 200);
     }
-    close(fd);
+    close_socket(s);
 }
 
 // ------------------------------------------------------------ TX
@@ -675,10 +622,9 @@ void FakeBoard::stop_tx()
         if (opt.tx_end)
             opt.tx_end(tx_result());
     }
-    if (tx_fd >= 0)
-        close(tx_fd);
-    tx_fd = -1;
-    tx_owner = -1;
+    close_socket(tx_socket);
+    tx_socket = NO_SOCKET;
+    tx_owner = NO_SOCKET;
 }
 
 // docs/design.md of pluto-direct, section 3, "Reception"
@@ -754,7 +700,7 @@ void FakeBoard::tx_play(const double dt)
         tx_fifo_pos += size_t(n);
         if (tx_fifo_pos > (1 << 20) || tx_fifo_pos == tx_fifo.size())
         {
-            tx_fifo.erase(tx_fifo.begin(), tx_fifo.begin() + long(tx_fifo_pos));
+            tx_fifo.erase(tx_fifo.begin(), tx_fifo.begin() + ptrdiff_t(tx_fifo_pos));
             tx_fifo_pos = 0;
         }
     }
@@ -772,7 +718,6 @@ void FakeBoard::tx_play(const double dt)
 void FakeBoard::tx_run()
 {
     typedef std::chrono::steady_clock clk;
-    const sockaddr_in host = loopback(tx_host_port);
     std::vector<uint8_t> buf(16384), held;
     std::vector<std::vector<uint8_t>> old;
     std::mt19937 rng(1);
@@ -785,17 +730,15 @@ void FakeBoard::tx_run()
         le(&s[4], 18000000, 4);
         le(&s[8], 1ull << 38, 8);
         le(&s[16], 1ull << 38, 8);
-        sendto(tx_fd, s.data(), s.size(), 0, (const sockaddr *)&host, sizeof(host));
+        udp_send(tx_socket, tx_host_port, s.data(), s.size());
     }
     while (tx_on)
     {
-        pollfd p = {tx_fd, POLLIN, 0};
-        const timespec ts = {0, 50000};
-        ppoll(&p, 1, &ts, nullptr);
+        wait_readable({tx_socket}, 50);
 
         std::lock_guard<std::mutex> lock(mutex);
-        ssize_t n;
-        while ((n = recv(tx_fd, buf.data(), buf.size(), MSG_DONTWAIT)) > 0)
+        ptrdiff_t n;
+        while ((n = udp_receive(tx_socket, buf.data(), buf.size())) > 0)
         {
             const size_t k = n >= 16 ? size_t(le(&buf[4], 4)) : 0;
             if (has(opt.tx_drop, k) ||
@@ -837,14 +780,14 @@ void FakeBoard::tx_run()
         le(&s[48], opt.fifo_bytes, 4);
         le(&s[52], tx_running_state ? 1 : 0, 4);
         if (rng() % 100 >= opt.status_loss)
-            sendto(tx_fd, s.data(), s.size(), 0, (const sockaddr *)&host, sizeof(host));
+            udp_send(tx_socket, tx_host_port, s.data(), s.size());
         if (opt.status_shuffle)
         {
             old.push_back(s);
             if (old.size() > 5)
             {
-                sendto(tx_fd, old.front().data(), 64, 0, (const sockaddr *)&host, sizeof(host));
-                sendto(tx_fd, "junk", 4, 0, (const sockaddr *)&host, sizeof(host));
+                udp_send(tx_socket, tx_host_port, old.front().data(), 64);
+                udp_send(tx_socket, tx_host_port, "junk", 4);
                 old.erase(old.begin());
             }
         }

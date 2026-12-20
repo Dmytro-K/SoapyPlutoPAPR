@@ -23,18 +23,19 @@
 // decoder position inside the 32768 burst sync period is advanced by that count
 // (and the expected sync counter by the number of skipped sync bursts); the next
 // sync burst is still checked, so an inconsistency falls back to the magic search.
+//
+// Threads: between start() and stop() an I/O thread owns the loop and moves what arrives into
+// a ring. It looks at nothing but the source address: checking, decoding and the statistics
+// are done by the thread that calls recv(). When the ring is full the I/O thread stops reading,
+// and the socket buffer fills. So data is lost only where it always was, in the system or on
+// the way, and every loss shows as a gap in the offsets.
 
 #include "rx.hpp"
 
 #include <algorithm>
-#include <cerrno>
-#include <climits>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
-#include <poll.h>
-#include <sys/socket.h>
-#include <sys/uio.h>
-#include <unistd.h>
 
 static_assert(sizeof(iqnet_hdr) == IQNET_HDR_LEN, "iqnet_hdr must be 16 bytes");
 static_assert(IQNET_BURST == iqnet::CS12_BURST, "payload granularity must be one CS12 burst");
@@ -45,10 +46,13 @@ namespace iqnet
 namespace
 {
 
-constexpr unsigned UDP_BATCH = 64;  // datagrams per recvmmsg()
-// one receive slot holds the largest datagram of either path (jumbo with path=pl), rounded
-// up to a cache line; anything bigger arrives with MSG_TRUNC and is rejected
-constexpr size_t UDP_SLOT = (IQNET_HDR_LEN + IQNET_MAX_PAYLOAD + 63) & ~size_t(63);
+constexpr unsigned UDP_BATCH = 64;  // datagrams, see mtu()
+constexpr size_t MIN_RING = 1 << 20;
+// The caller takes at most so much from the ring at once: it is freed in pieces of this size
+constexpr size_t TAKE_MAX = 256 << 10;
+// and is woken at the latest when so much waits
+constexpr size_t WAKE_MAX = 1 << 20;
+constexpr int NO_DATA_MS = 1000;
 constexpr int CTRL_START_MS = 10000;  // the board allocates and enables the IIO DMA blocks
 constexpr int CTRL_STOP_MS = 12000;   // STOP returns after every in-flight block is back
                                       // (the board may take up to 10 s)
@@ -57,35 +61,150 @@ constexpr int CTRL_STATS_MS = 1000;
 // different stream (e.g. stale datagrams of the previous START): resynchronise to it
 constexpr uint64_t REORDER_WINDOW = 4u << 20;
 
-#ifdef __linux__
-typedef struct mmsghdr udp_mmsg;
-#else
-struct udp_mmsg
-{
-    struct msghdr msg_hdr;
-    unsigned int msg_len;
-};
-#endif
-
 }  // namespace
 
-struct UdpRx::Net
+struct UdpRx::Net final : UdpSocket::Handler
 {
-    int udp_fd = -1;
     uint16_t port = 0;
-    Ctrl ctrl;  // its peer address is the expected UDP source address
-    Wake wake;
     bool started = false;
     size_t payload_len = 0;
-    size_t block_size = 0;
 
-    // one recvmmsg() batch
-    std::vector<uint8_t> slab;
-    std::vector<udp_mmsg> msgs;
-    std::vector<struct iovec> iov;
-    std::vector<struct sockaddr_in> from;
+    // ---------------------------------------------------- between the I/O thread and recv()
 
-    // accepted datagrams of the current batch, consumed in order by udp_recv()
+    // One receive of the system: a datagram, or several joined ones
+    struct Received
+    {
+        size_t pos;  // in the ring
+        size_t len;  // 0: cut
+        uint32_t from;
+    };
+    static size_t room_for(const size_t len)  // every receive begins a new cache line
+    {
+        return (std::max<size_t>(len, 1) + 63) & ~size_t(63);
+    }
+
+    std::unique_ptr<uint8_t[]> ring;  // memory the system provides when it is first used
+    size_t ring_size = 0;
+
+    std::mutex mutex;  // guards down to `ended`
+    std::condition_variable ready;
+    std::vector<Received> queue;  // in order, from `head` on
+    size_t head = 0;
+    size_t queued = 0;        // bytes in it
+    size_t oldest = 0;        // start of what the caller has not released yet
+    bool in_use = false;      // there is such data
+    size_t wake_at = 0;       // the caller sleeps until so many bytes are queued; 0 = it does not
+    bool want_space = false;  // reading is paused: wake the loop when there is room again
+    bool ended = false;       // the board has hung up and everything it has sent is queued
+
+    // ---------------------------------------------------- of the loop
+
+    std::vector<Received> fresh;  // received in this round, not queued yet
+    size_t wpos = 0;              // where the next receive goes
+    bool paused = false;
+    bool hung_up = false;
+    unsigned quiet = 0;  // rounds without data since then
+    bool heard = false;  // anything at all
+    bool discard = false;
+    unsigned discarded = 0;
+
+    // Make room for one receive at wpos, at the start of the ring if necessary; mutex is held.
+    bool make_room()
+    {
+        if (!in_use && fresh.empty())
+        {
+            wpos = 0;  // all consumed: stay in the part of the ring that is in the cache
+            return true;
+        }
+        const size_t first = in_use ? oldest : fresh.front().pos;
+        if (wpos > first && ring_size - wpos < UdpSocket::RECV_MAX)
+        {
+            if (first <= UdpSocket::RECV_MAX)
+                return false;
+            wpos = 0;
+        }
+        return wpos > first || first - wpos > UdpSocket::RECV_MAX;
+    }
+
+    uint8_t *receive_buffer(size_t &size) override
+    {
+        if (fresh.empty())
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (!in_use)
+                wpos = 0;
+        }
+        size = UdpSocket::RECV_MAX;
+        return ring.get() + wpos;
+    }
+
+    void received(const size_t len, const uint32_t from, const bool cut) override
+    {
+        quiet = 0;
+        if (discard)
+        {
+            discarded++;
+            return;
+        }
+        heard = true;
+        fresh.push_back({wpos, cut ? 0 : len, from});
+        wpos += room_for(cut ? 0 : len);
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!make_room())
+        {
+            paused = want_space = true;
+            sock.stop_receiving();
+            io.spin(false);
+        }
+    }
+
+    // end of a round: hand over what it has brought
+    void publish()
+    {
+        // The round in which the connection closed may not have looked at the socket
+        const bool last = hung_up && !paused && ++quiet == 3;
+        if (fresh.empty() && !last)
+            return;
+        bool notify;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (!fresh.empty() && !in_use)
+            {
+                in_use = true;
+                oldest = fresh.front().pos;
+            }
+            for (const Received &r : fresh)
+                queued += r.len;
+            queue.insert(queue.end(), fresh.begin(), fresh.end());
+            ended = ended || last;
+            notify = wake_at != 0 && (queued >= wake_at || want_space || ended);
+        }
+        fresh.clear();
+        if (last)
+            io.spin(false);
+        if (notify)
+            ready.notify_one();
+    }
+
+    void resume()
+    {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (!paused || !make_room())
+                return;
+            paused = want_space = false;
+        }
+        quiet = 0;
+        sock.start_receiving();
+        if (hung_up)
+            io.spin(true);
+    }
+
+    // ---------------------------------------------------- of the caller
+
+    std::vector<Received> batch;  // the ring memory `pkts` points into
+
+    // accepted datagrams of the batch, consumed in order by recv()
     struct Packet
     {
         const uint8_t *data;
@@ -104,57 +223,131 @@ struct UdpRx::Net
 
     RxStats st;  // since START
 
-    int recv_batch()
+    /**
+     * The batch is consumed: give its memory back and take the next one.
+     * @param least wait until so many bytes are there or the deadline has passed, 0 = do not wait
+     * @return false if there is nothing more and the board has ended the stream
+     */
+    bool take(const size_t least, const clk::time_point &deadline,
+              const std::atomic<bool> &interrupted)
     {
-        for (unsigned i = 0; i < UDP_BATCH; i++)
+        std::unique_lock<std::mutex> lock(mutex);
+        batch.clear();
+        in_use = head < queue.size();
+        if (in_use)
+            oldest = queue[head].pos;
+        if (want_space)
+            io.wake();
+        if (least != 0)
         {
-            msgs[i].msg_hdr.msg_namelen = sizeof(from[i]);
-            msgs[i].msg_hdr.msg_flags = 0;
-            msgs[i].msg_len = 0;
+            wake_at = std::min(least, std::min(WAKE_MAX, ring_size / 4));
+            ready.wait_until(lock, deadline, [&] {
+                return queued >= wake_at || (want_space && head < queue.size()) || ended ||
+                       interrupted;
+            });
+            wake_at = 0;
         }
-#ifdef __linux__
-        return recvmmsg(udp_fd, msgs.data(), UDP_BATCH, MSG_DONTWAIT, nullptr);
-#else
-        unsigned n = 0;
-        for (; n < UDP_BATCH; n++)
+        for (size_t n = 0; head < queue.size() && n < TAKE_MAX; head++)
         {
-            const ssize_t r = recvmsg(udp_fd, &msgs[n].msg_hdr, MSG_DONTWAIT);
-            if (r < 0)
-            {
-                if (n == 0)
-                    return -1;
-                break;
-            }
-            msgs[n].msg_len = unsigned(r);
+            batch.push_back(queue[head]);
+            n += queue[head].len;
+            queued -= queue[head].len;
         }
-        return int(n);
-#endif
+        if (2 * head >= queue.size())
+        {
+            queue.erase(queue.begin(), queue.begin() + ptrdiff_t(head));
+            head = 0;
+        }
+        return !batch.empty() || !ended;
+    }
+
+    // ---------------------------------------------------- start and stop
+
+    Net()
+    {
+        io.on_iteration = [this] { publish(); };
+        io.on_wake = [this] { resume(); };
+        io.on_timer = [this] {
+            if (!heard && !hung_up)
+                logmsg(IQNET_LOG_WARNING,
+                       "iqnet: no data from %s in the first second: does a firewall block UDP "
+                       "to port %u?",
+                       addr_str(ctrl.peer).c_str(), (unsigned)port);
+        };
+    }
+
+    ~Net()
+    {
+        stop_receiving();
     }
 
     void drain()
     {
-        uint8_t tmp[UDP_SLOT];
-        unsigned n = 0;
-        while (::recv(udp_fd, tmp, sizeof(tmp), MSG_DONTWAIT) >= 0)
-            n++;
-        if (n != 0)
-            logmsg(IQNET_LOG_DEBUG, "iqnet: dropped %u stale datagrams", n);
+        const clk::time_point deadline = clk::now() + std::chrono::milliseconds(500);
+        discard = true;
+        discarded = 0;
+        sock.start_receiving();
+        // libuv for Windows before 1.45 hands over in one round what the last one has found
+        for (unsigned idle = 0; idle < 2 && clk::now() < deadline;)
+        {
+            const unsigned before = discarded;
+            io.poll_once();
+            idle = discarded == before ? idle + 1 : 0;
+        }
+        sock.stop_receiving();
+        discard = false;
+        if (discarded != 0)
+            logmsg(IQNET_LOG_DEBUG, "iqnet: dropped %u stale datagrams", discarded);
+    }
+
+    // After the reply to START: splitting needs the length of the datagrams. What has arrived
+    // before waits in the socket buffer, one by one.
+    void start_receiving()
+    {
+        sock.join_received(true);
+        sock.start_receiving();
+        ctrl.monitor([this] {
+            // nothing more will be sent, but what the socket holds still counts
+            hung_up = true;
+            if (!paused)
+                io.spin(true);
+        });
+        io.set_timer(NO_DATA_MS);
+        io.start_thread();
+    }
+
+    // The caller owns the loop again, and everything is as before start_receiving()
+    void stop_receiving()
+    {
+        io.stop_thread();
+        ctrl.monitor(nullptr);
+        io.set_timer(0);
+        io.spin(false);
+        if (sock.is_open())
+        {
+            sock.stop_receiving();
+            sock.join_received(false);  // what comes until the next start has any length
+        }
+        std::lock_guard<std::mutex> lock(mutex);
+        queue.clear();
+        fresh.clear();
+        batch.clear();
+        pkts.clear();
+        head = queued = oldest = wpos = pkt_idx = pkt_pos = 0;
+        quiet = 0;
+        in_use = want_space = ended = paused = hung_up = heard = false;
     }
 
     void reset_stream()
     {
-        pkts.clear();
-        pkt_idx = pkt_pos = 0;
         next_offset = 0;
         next_seq = 0;
         st = RxStats();
     }
 
-    ~Net()
-    {
-        if (udp_fd >= 0)
-            ::close(udp_fd);
-    }
+    IoLoop io;      // the last members: the loop ends before what it uses
+    Ctrl ctrl{io};  // its peer address is the expected UDP source address
+    UdpSocket sock{io, *this};
 };
 
 UdpRx::UdpRx(const NetConfig &_cfg, const HostFormat _format, const WireFormat _wire,
@@ -163,58 +356,22 @@ UdpRx::UdpRx(const NetConfig &_cfg, const HostFormat _format, const WireFormat _
       nch(mask_channels(_chan_mask)), net(new Net), cs12(nch)
 {
     Net &u = *net;
-    u.udp_fd = socket(AF_INET, SOCK_DGRAM, 0);
-    if (u.udp_fd < 0)
-        throw Error(IQNET_ERR_STREAM, std::string("iqnet: UDP socket: ") + strerror(errno));
-    set_cloexec(u.udp_fd);
-
-    // A large receive buffer absorbs scheduling hiccups of the reading thread.
-    // SO_RCVBUFFORCE ignores net.core.rmem_max but needs CAP_NET_ADMIN.
-    const int want = int(std::min<size_t>(cfg.rcvbuf, INT_MAX / 2));
-#ifdef SO_RCVBUFFORCE
-    if (setsockopt(u.udp_fd, SOL_SOCKET, SO_RCVBUFFORCE, &want, sizeof(want)) != 0)
-#endif
-        setsockopt(u.udp_fd, SOL_SOCKET, SO_RCVBUF, &want, sizeof(want));
-    int got = 0;
-    socklen_t got_len = sizeof(got);
-    getsockopt(u.udp_fd, SOL_SOCKET, SO_RCVBUF, &got, &got_len);
-#ifdef __linux__
-    got /= 2;  // Linux reports twice the requested size (bookkeeping overhead)
-#endif
-    if (got < want)
+    u.sock.open();
+    const size_t got = u.sock.set_receive_buffer(cfg.rcvbuf);
+    if (got < cfg.rcvbuf)
         logmsg(IQNET_LOG_WARNING,
-               "iqnet: UDP receive buffer is %d bytes, %d requested; raise it with "
-               "'sysctl -w net.core.rmem_max=%d' to avoid drops",
-               got, want, want);
-
-    struct sockaddr_in a;
-    memset(&a, 0, sizeof(a));
-    a.sin_family = AF_INET;
-    a.sin_addr.s_addr = htonl(INADDR_ANY);
-    a.sin_port = htons(cfg.udp_port);
-    if (bind(u.udp_fd, (const struct sockaddr *)&a, sizeof(a)) != 0)
-        throw Error(IQNET_ERR_STREAM, "iqnet: cannot bind UDP port " +
-                                          std::to_string(cfg.udp_port) + ": " + strerror(errno));
-    socklen_t addr_len = sizeof(a);
-    if (getsockname(u.udp_fd, (struct sockaddr *)&a, &addr_len) == 0)
-        u.port = ntohs(a.sin_port);
-
-    u.slab.assign(size_t(UDP_BATCH) * UDP_SLOT, 0);
-    u.msgs.resize(UDP_BATCH);
-    u.iov.resize(UDP_BATCH);
-    u.from.resize(UDP_BATCH);
-    for (unsigned i = 0; i < UDP_BATCH; i++)
-    {
-        u.iov[i].iov_base = u.slab.data() + size_t(i) * UDP_SLOT;
-        u.iov[i].iov_len = UDP_SLOT;
-        memset(&u.msgs[i], 0, sizeof(u.msgs[i]));
-        u.msgs[i].msg_hdr.msg_name = &u.from[i];
-        u.msgs[i].msg_hdr.msg_namelen = sizeof(u.from[i]);
-        u.msgs[i].msg_hdr.msg_iov = &u.iov[i];
-        u.msgs[i].msg_hdr.msg_iovlen = 1;
-    }
-
-    logmsg(IQNET_LOG_INFO, "iqnet: UDP port %u, receive buffer %d bytes", (unsigned)u.port, got);
+               "iqnet: UDP receive buffer is %lu bytes, %lu requested"
+#ifdef __linux__
+               "; raise net.core.rmem_max with sysctl to avoid drops"
+#endif
+               ,
+               (unsigned long)got, (unsigned long)cfg.rcvbuf);
+    u.sock.bind(0, cfg.udp_port);
+    u.port = u.sock.port();
+    u.ring_size = std::max(cfg.rcvbuf, MIN_RING);
+    u.ring.reset(new uint8_t[u.ring_size]);
+    logmsg(IQNET_LOG_INFO, "iqnet: UDP port %u, receive buffer %lu bytes", (unsigned)u.port,
+           (unsigned long)got);
 }
 
 UdpRx::~UdpRx()
@@ -248,29 +405,41 @@ RxStats UdpRx::stats() const
 void UdpRx::start(const unsigned decim)
 {
     std::lock_guard<std::mutex> control(control_mutex);
-    stop_and_wait();
+    stop_and_wait(false);
     std::lock_guard<std::mutex> lock(io_mutex);
-    if (net->udp_fd < 0)
+    if (!net->sock.is_open())
         throw Error(IQNET_ERR_STREAM, "the stream is closed");
-    start_locked(decim);
+    try
+    {
+        start_locked(decim);
+    }
+    catch (...)
+    {
+        stop_locked();
+        throw;
+    }
     active = true;
 }
 
 void UdpRx::stop()
 {
     std::lock_guard<std::mutex> control(control_mutex);
-    stop_and_wait();
+    stop_and_wait(false);
 }
 
 // control_mutex is held. recv() may be blocked in another thread: get it out first.
-void UdpRx::stop_and_wait()
+void UdpRx::stop_and_wait(const bool and_close)
 {
-    interrupted = true;
-    net->wake.set();
+    {
+        std::lock_guard<std::mutex> lock(net->mutex);  // recv() looks at the flag under it
+        interrupted = true;
+    }
+    net->ready.notify_all();
     std::lock_guard<std::mutex> lock(io_mutex);
     stop_locked();
+    if (and_close)
+        net->sock.close();
     cs12.reset();
-    net->wake.clear();
     interrupted = false;
     active = false;
 }
@@ -279,19 +448,13 @@ void UdpRx::stop_and_wait()
 void UdpRx::close()
 {
     std::lock_guard<std::mutex> control(control_mutex);
-    stop_and_wait();
-    std::lock_guard<std::mutex> lock(io_mutex);
-    if (net->udp_fd >= 0)
-        ::close(net->udp_fd);
-    net->udp_fd = -1;
+    stop_and_wait(true);
 }
 
 void UdpRx::start_locked(const unsigned decim)
 {
     Net &u = *net;
-    u.ctrl.close();
     u.reset_stream();
-    u.started = false;
     ended = false;
 
     // datagrams of a previous stream must not be taken for this one
@@ -319,12 +482,14 @@ void UdpRx::start_locked(const unsigned decim)
     if (want != IQNET_DEFAULT_PAYLOAD)
         opts += " payload=" + std::to_string(want);
     opts += cfg.start_options;
+    if (cfg.pl)
+        u.sock.open_firewall(u.ctrl.peer, IQNET_PL_SRC_PORT);
     const std::string cmd =
         "START " + std::to_string(u.port) + " " + wire_mode(wire) + opts + "\n";
     std::string reply;
     if (!u.ctrl.send_all(cmd) || !u.ctrl.read_line(CTRL_START_MS, reply))
     {
-        u.ctrl.close();
+        u.ctrl.close();  // do not ask for anything else
         throw Error(IQNET_ERR_CONNECT, "no reply to START from " + addr_str(u.ctrl.peer));
     }
 
@@ -343,8 +508,9 @@ void UdpRx::start_locked(const unsigned decim)
         logmsg(IQNET_LOG_WARNING, "iqnet: requested %lu B/datagram, the board sends %lu",
                (unsigned long)want, len);
     payload_len = len;
-    u.block_size = block_size;
+    u.payload_len = len;
     u.started = true;
+    u.start_receiving();
 
     if (cfg.pl)
         logmsg(IQNET_LOG_INFO,
@@ -362,10 +528,12 @@ void UdpRx::stop_locked()
 {
     Net &u = *net;
 
-    if (u.ctrl.fd >= 0)
+    u.stop_receiving();
+    if (u.ctrl.is_open())
     {
         std::string line;
-        if (u.ctrl.send_all("STATS\n") && u.ctrl.read_line(CTRL_STATS_MS, line))
+        const bool answers = u.ctrl.send_all("STATS\n") && u.ctrl.read_line(CTRL_STATS_MS, line);
+        if (answers)
         {
             logmsg(IQNET_LOG_INFO, "iqnet board: %s", line.c_str());
             unsigned long long ovf = 0, shrt = 0, serr = 0, ldrop = 0;
@@ -382,11 +550,14 @@ void UdpRx::stop_locked()
                 logmsg(IQNET_LOG_WARNING, "iqnet board: PL streamer dropped %llu Linux frames",
                        ldrop);
         }
-        if (!u.ctrl.send_all("STOP\n") || !u.ctrl.read_line(CTRL_STOP_MS, line) ||
-            line.compare(0, 2, "OK") != 0)
+        if (!answers)  // closing the connection stops the stream as well
+            logmsg(IQNET_LOG_WARNING, "iqnet: %s does not answer, closing the connection",
+                   addr_str(u.ctrl.peer).c_str());
+        else if (!u.ctrl.send_all("STOP\n") || !u.ctrl.read_line(CTRL_STOP_MS, line) ||
+                 line.compare(0, 2, "OK") != 0)
             logmsg(IQNET_LOG_WARNING, "iqnet: STOP not confirmed (%s)", line.c_str());
-        u.ctrl.close();
     }
+    u.ctrl.close();
 
     if (u.started)
     {
@@ -402,152 +573,50 @@ void UdpRx::stop_locked()
                (unsigned long long)u.st.restarts);
         u.started = false;
     }
-    u.pkts.clear();
-    u.pkt_idx = u.pkt_pos = 0;
 }
 
-// Looks at the control connection without waiting.
-bool UdpRx::board_alive()
-{
-    Ctrl &ctrl = net->ctrl;
-    struct pollfd p = {ctrl.fd, POLLIN, 0};
-    if (ctrl.fd >= 0 && (poll(&p, 1, 0) <= 0 || ctrl.service()))
-        return true;
-    ended = true;
-    return false;
-}
-
-// Receive and validate the next batch of datagrams into net->pkts.
-// Waits up to waitUs for the first one (0 = poll only).
+// Take what the I/O thread has received, and check and place it into net->pkts.
+// `wanted`: wait for so many I/Q bytes, at the latest until the deadline. 0 = do not wait.
 // Returns the number of accepted datagrams, 0 if none, or a IQNET_ERR_* error.
-int UdpRx::fill(const long long waitUs)
+int UdpRx::fill(const size_t wanted, const clk::time_point &deadline)
 {
     Net &u = *net;
     u.pkts.clear();
     u.pkt_idx = 0;
     u.pkt_pos = 0;
-
-    if (waitUs > 0)
+    const size_t headers = (wanted + u.payload_len - 1) / u.payload_len * IQNET_HDR_LEN;
+    if (!u.take(wanted == 0 ? 0 : wanted + headers, deadline, interrupted))
     {
-        struct pollfd fds[3] = {
-            {u.udp_fd, POLLIN, 0}, {u.ctrl.fd, POLLIN, 0}, {u.wake.fd(), POLLIN, 0}};
-        // nothing more will come once the board has hung up; what is queued still counts
-        const bool hung_up = u.ctrl.fd < 0;
-        const int ms = hung_up ? 0 : int(std::min<long long>((waitUs + 999) / 1000, INT_MAX));
-        const int r = poll(fds, 3, ms);
-        if (r < 0)
-        {
-            if (errno == EINTR)
-                return 0;
-            logmsg(IQNET_LOG_ERROR, "iqnet: poll: %s", strerror(errno));
-            return IQNET_ERR_STREAM;
-        }
-        if ((fds[0].revents & POLLIN) == 0)
-        {
-            // control socket readable while no data is queued
-            return hung_up || (fds[1].revents != 0 && !board_alive()) ? IQNET_ERR_STREAM : 0;
-        }
-    }
-
-    const int n = u.recv_batch();
-    if (n < 0)
-    {
-        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
-            return 0;
-        logmsg(IQNET_LOG_ERROR, "iqnet: recvmmsg: %s", strerror(errno));
+        ended = true;
         return IQNET_ERR_STREAM;
     }
+    if (u.batch.empty())
+        return 0;
 
-    for (int i = 0; i < n; i++)
+    const size_t stride = IQNET_HDR_LEN + u.payload_len;
+    for (const Net::Received &r : u.batch)
     {
-        const udp_mmsg &m = u.msgs[i];
-        const uint8_t *d = u.slab.data() + size_t(i) * UDP_SLOT;
-        const size_t len = m.msg_len;
-
-        if (u.from[i].sin_addr.s_addr != u.ctrl.peer.s_addr)
+        if (r.from != u.ctrl.peer)
         {
             if (u.st.foreign++ == 0)
                 logmsg(IQNET_LOG_WARNING, "iqnet: ignoring datagrams from %s (expected source %s)",
-                       addr_str(u.from[i].sin_addr).c_str(), addr_str(u.ctrl.peer).c_str());
+                       addr_str(r.from).c_str(), addr_str(u.ctrl.peer).c_str());
             continue;
         }
-        if ((m.msg_hdr.msg_flags & MSG_TRUNC) != 0 || len < IQNET_HDR_LEN ||
-            get_le32(d) != IQNET_MAGIC)
+        // All datagrams of a joined receive but the last one have the same length. Without a
+        // header at every such distance this is one datagram that is too long, or they are of
+        // another stream.
+        const uint8_t *const d = u.ring.get() + r.pos;
+        size_t at = stride;
+        while (at < r.len && r.len - at > IQNET_HDR_LEN && get_le32(d + at) == IQNET_MAGIC)
+            at += stride;
+        if (r.len == 0 || at < r.len)
         {
             u.st.bad++;
             continue;
         }
-        const size_t plen = len - IQNET_HDR_LEN;
-        // never longer than the payload_len of the START reply (path=kernel may send a
-        // shorter last datagram of a short block)
-        if (plen == 0 || plen % IQNET_BURST != 0 || plen > payload_len)
-        {
-            u.st.bad++;
-            continue;
-        }
-        const uint32_t seq = get_le32(d + 4);
-        const uint64_t offset = get_le64(d + 8);
-
-        Net::Packet p = {d + IQNET_HDR_LEN, plen, 0, false, false};
-        if (seq == 0 && offset == 0 && u.next_offset != 0)
-        {
-            // first datagram of a new stream (the board restarted it): unknown distance
-            p.gap = true;
-            p.restart = true;
-            u.st.restarts++;
-            logmsg(IQNET_LOG_WARNING,
-                   "iqnet: new stream from the board (seq 0, offset 0; expected seq %u, "
-                   "offset %llu), resync",
-                   (unsigned)u.next_seq, (unsigned long long)u.next_offset);
-        }
-        else if (offset > u.next_offset && (offset - u.next_offset) % IQNET_BURST == 0)
-        {
-            // datagrams lost in the network / socket buffer (seq jump) and/or bytes the
-            // board skipped (DMA overflow, dropped short block: offset jump only)
-            p.gap = true;
-            p.lost = offset - u.next_offset;
-            u.st.gaps++;
-            u.st.lost_bytes += p.lost;
-            const int32_t dseq = int32_t(seq - u.next_seq);
-            const uint64_t net_dgrams = dseq > 0 ? uint64_t(dseq) : 0;
-            const uint64_t net_bytes = std::min<uint64_t>(p.lost, net_dgrams * payload_len);
-            const uint64_t board_bytes = p.lost - net_bytes;
-            u.st.lost_datagrams += net_dgrams;
-            if (board_bytes != 0)
-            {
-                u.st.board_gaps++;
-                u.st.board_lost_bytes += board_bytes;
-            }
-            const bool first = u.st.gaps == 1;
-            logmsg(first ? IQNET_LOG_WARNING : IQNET_LOG_DEBUG,
-                   "iqnet: %llu bytes lost at offset %llu (%llu datagrams in the network "
-                   "or socket buffer, %llu bytes dropped on the board)%s",
-                   (unsigned long long)p.lost, (unsigned long long)u.next_offset,
-                   (unsigned long long)net_dgrams, (unsigned long long)board_bytes,
-                   first && net_dgrams != 0
-                       ? " (a larger receive buffer may help, see net.core.rmem_max)"
-                       : "");
-        }
-        else if (offset < u.next_offset && u.next_offset - offset <= REORDER_WINDOW)
-        {
-            u.st.late++;  // duplicate or reordered behind a newer datagram: already skipped
-            continue;
-        }
-        else if (offset != u.next_offset)
-        {
-            p.gap = true;
-            p.restart = true;
-            u.st.restarts++;
-            logmsg(IQNET_LOG_WARNING,
-                   "iqnet: stream discontinuity (offset %llu, expected %llu), resync",
-                   (unsigned long long)offset, (unsigned long long)u.next_offset);
-        }
-
-        u.next_offset = offset + plen;
-        u.next_seq = seq + 1;
-        u.st.datagrams++;
-        u.st.bytes += plen;
-        u.pkts.push_back(p);
+        for (at = 0; at < r.len; at += stride)
+            accept(d + at, std::min(stride, r.len - at));
     }
     {
         std::lock_guard<std::mutex> lock(stats_mutex);
@@ -558,6 +627,88 @@ int UdpRx::fill(const long long waitUs)
     return int(u.pkts.size());
 }
 
+// Check one datagram and place it in the stream.
+void UdpRx::accept(const uint8_t *d, const size_t len)
+{
+    Net &u = *net;
+    if (len < IQNET_HDR_LEN || get_le32(d) != IQNET_MAGIC)
+    {
+        u.st.bad++;
+        return;
+    }
+    const size_t plen = len - IQNET_HDR_LEN;
+    // never longer than the payload_len of the START reply (path=kernel may send a
+    // shorter last datagram of a short block)
+    if (plen == 0 || plen % IQNET_BURST != 0)
+    {
+        u.st.bad++;
+        return;
+    }
+    const uint32_t seq = get_le32(d + 4);
+    const uint64_t offset = get_le64(d + 8);
+
+    Net::Packet p = {d + IQNET_HDR_LEN, plen, 0, false, false};
+    if (seq == 0 && offset == 0 && u.next_offset != 0)
+    {
+        // first datagram of a new stream (the board restarted it): unknown distance
+        p.gap = true;
+        p.restart = true;
+        u.st.restarts++;
+        logmsg(IQNET_LOG_WARNING,
+               "iqnet: new stream from the board (seq 0, offset 0; expected seq %u, "
+               "offset %llu), resync",
+               (unsigned)u.next_seq, (unsigned long long)u.next_offset);
+    }
+    else if (offset > u.next_offset && (offset - u.next_offset) % IQNET_BURST == 0)
+    {
+        // datagrams lost in the network / socket buffer (seq jump) and/or bytes the
+        // board skipped (DMA overflow, dropped short block: offset jump only)
+        p.gap = true;
+        p.lost = offset - u.next_offset;
+        u.st.gaps++;
+        u.st.lost_bytes += p.lost;
+        const int32_t dseq = int32_t(seq - u.next_seq);
+        const uint64_t net_dgrams = dseq > 0 ? uint64_t(dseq) : 0;
+        const uint64_t net_bytes = std::min<uint64_t>(p.lost, net_dgrams * payload_len);
+        const uint64_t board_bytes = p.lost - net_bytes;
+        u.st.lost_datagrams += net_dgrams;
+        if (board_bytes != 0)
+        {
+            u.st.board_gaps++;
+            u.st.board_lost_bytes += board_bytes;
+        }
+        const bool first = u.st.gaps == 1;
+        logmsg(first ? IQNET_LOG_WARNING : IQNET_LOG_DEBUG,
+               "iqnet: %llu bytes lost at offset %llu (%llu datagrams in the network "
+               "or socket buffer, %llu bytes dropped on the board)%s",
+               (unsigned long long)p.lost, (unsigned long long)u.next_offset,
+               (unsigned long long)net_dgrams, (unsigned long long)board_bytes,
+               first && net_dgrams != 0
+                   ? " (a larger receive buffer may help, see net.core.rmem_max)"
+                   : "");
+    }
+    else if (offset < u.next_offset && u.next_offset - offset <= REORDER_WINDOW)
+    {
+        u.st.late++;  // duplicate or reordered behind a newer datagram: already skipped
+        return;
+    }
+    else if (offset != u.next_offset)
+    {
+        p.gap = true;
+        p.restart = true;
+        u.st.restarts++;
+        logmsg(IQNET_LOG_WARNING,
+               "iqnet: stream discontinuity (offset %llu, expected %llu), resync",
+               (unsigned long long)offset, (unsigned long long)u.next_offset);
+    }
+
+    u.next_offset = offset + plen;
+    u.next_seq = seq + 1;
+    u.st.datagrams++;
+    u.st.bytes += plen;
+    u.pkts.push_back(p);
+}
+
 int UdpRx::recv(void *const *buffs, const size_t num, const size_t least_wanted,
                 const int64_t timeoutUs)
 {
@@ -565,7 +716,7 @@ int UdpRx::recv(void *const *buffs, const size_t num, const size_t least_wanted,
     const clk::time_point deadline = deadline_in(timeoutUs);
     std::lock_guard<std::mutex> lock(io_mutex);
     Net &u = *net;
-    if (u.udp_fd < 0)
+    if (!u.sock.is_open())
         return IQNET_ERR_STREAM;
     if (!u.started || num == 0)
         return 0;
@@ -574,9 +725,6 @@ int UdpRx::recv(void *const *buffs, const size_t num, const size_t least_wanted,
     size_t done = 0;
     for (;;)
     {
-        if (interrupted)  // stop() is waiting for this thread
-            return done != 0 ? int(done) : IQNET_ERR_TIMEOUT;
-
         // 1. hand out what is already decoded / received
         if (wire == WIRE_CS12)
         {
@@ -608,25 +756,22 @@ int UdpRx::recv(void *const *buffs, const size_t num, const size_t least_wanted,
         // 2. nothing queued: receive, blocking only while too little was delivered
         if (u.pkt_idx >= u.pkts.size())
         {
-            long long waitUs = 0;
-            if (done < least)
-                waitUs =
-                    std::chrono::duration_cast<std::chrono::microseconds>(deadline - clk::now())
-                        .count();
-            const int r = fill(waitUs);
+            const bool hurry = interrupted;  // stop() is waiting for this thread
+            size_t wanted = 0;
+            if (done < least && !hurry)
+            {
+                const size_t unit = wire_unit_samples(wire);
+                wanted = (std::min(least - done, WAKE_MAX) + unit - 1) / unit * item;
+            }
+            const int r = fill(wanted, deadline);
             if (r < 0)
                 return done != 0 ? int(done) : r;
             if (r == 0)
             {
                 if (done >= least)
                     return int(done);
-                if (clk::now() >= deadline)
-                {
-                    if (done != 0)
-                        return int(done);
-                    // a caller that never waits has to hear of the end as well
-                    return board_alive() ? IQNET_ERR_TIMEOUT : IQNET_ERR_STREAM;
-                }
+                if (hurry || clk::now() >= deadline)
+                    return done != 0 ? int(done) : IQNET_ERR_TIMEOUT;
                 continue;
             }
         }

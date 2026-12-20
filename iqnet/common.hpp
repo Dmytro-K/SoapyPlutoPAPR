@@ -40,4 +40,7 @@ public:
 void logmsg(const int level, const char *format, ...) IQNET_PRINTF;
 void set_log(const int level, const iqnet_log_fn fn, void *user);
 
+// "" if it is not set. UTF-8, also on Windows.
+std::string environment(const char *name);
+
 }  // namespace iqnet

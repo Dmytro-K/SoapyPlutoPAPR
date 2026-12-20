@@ -4,6 +4,8 @@
 // (docs/design.md of pluto-direct, sections 2-4 and 8) and not from the module's code.
 #pragma once
 
+#include "sockets.hpp"
+
 #include <atomic>
 #include <cstdint>
 #include <deque>
@@ -72,7 +74,7 @@ struct BoardOptions
     RxPattern rx_pattern = PATTERN_NONE;
     uint64_t rx_samples = 0;                  // stop after so many, 0 = never
     uint64_t rx_gap_every = 0, rx_gap_n = 1;  // lose n datagrams after every so many
-    bool rx_gso = false;  // Linux: hand them to the kernel in one piece, as a fast sender does
+    bool rx_gso = false;  // hand them to the system in one piece, as a fast sender does
 
     // TX
     double tx_byte_rate = 0;  // DAC side, bytes per second; 0 = as fast as data comes. Without
@@ -123,6 +125,10 @@ public:
     {
         return rx_on;
     }
+    uint64_t rx_sent() const  // bytes of rx_pattern since START
+    {
+        return rx_bytes;
+    }
     void drop_connections();  // close every control connection
     // what a test in another process asks for with the control line "FAKE GAP <n>" etc.
     void lose_rx(const uint64_t datagrams)  // on the way: seq and offset jump
@@ -134,10 +140,11 @@ public:
         rx_skip += payloads;
     }
     std::atomic<bool> status_mute{false};  // the PL stops reporting (and playing)
+    std::atomic<bool> silent{false};       // nobody reads the control connections any more
 
 private:
     void serve();
-    std::string handle(const std::string &line, int conn);
+    std::string handle(const std::string &line, Socket conn);
     void stop_rx();
     void stop_tx();
     void rx_run(uint16_t port, size_t payload, RefWire wire, unsigned mask);
@@ -150,7 +157,7 @@ private:
     void tx_play(double dt);
 
     const BoardOptions opt;
-    int listen_fd = -1;
+    Socket listener = NO_SOCKET;
     uint16_t ctrl_port = 0;
     std::thread server;
     std::atomic<bool> quit{false}, kick{false};
@@ -159,12 +166,12 @@ private:
 
     std::atomic<bool> rx_on{false};
     std::thread rx_thread;
-    int rx_owner = -1;
-    std::atomic<uint64_t> rx_lose{0}, rx_skip{0};
+    Socket rx_owner = NO_SOCKET;
+    std::atomic<uint64_t> rx_lose{0}, rx_skip{0}, rx_bytes{0};
 
     std::atomic<bool> tx_on{false};
     std::thread tx_thread;
-    int tx_owner = -1, tx_fd = -1;
+    Socket tx_owner = NO_SOCKET, tx_socket = NO_SOCKET;
     uint16_t tx_host_port = 0;
     uint32_t tx_start_level = 0;
     double tx_sample_bytes = 0;    // of all channels, per sample of the AD9361

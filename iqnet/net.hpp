@@ -6,12 +6,14 @@
 #include "common.hpp"
 #include "convert.hpp"
 #include "iqnet_proto.h"
+#include "loop.hpp"
+#include "udp.hpp"
 
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <memory>
 #include <mutex>
-#include <netinet/in.h>
 #include <string>
 
 namespace iqnet
@@ -22,7 +24,7 @@ struct NetConfig
     std::string host;                      // board IPv4 address or hostname
     uint16_t udp_port = 30432;             // local UDP port for RX data, 0 = any
     uint16_t ctrl_port = IQNET_CTRL_PORT;  // TCP control port
-    size_t rcvbuf = 32 << 20;              // requested socket receive buffer, bytes
+    size_t rcvbuf = 32 << 20;              // bytes: socket receive buffer and ring of RX
     bool pl = false;                       // the PL streamer of the board instead of iqnet.ko
     size_t payload = 0;                    // bytes per datagram, 0 = board default
     size_t tx_start_level = 0;             // bytes buffered before TX starts, 0 = half
@@ -30,21 +32,13 @@ struct NetConfig
     std::string start_options;             // " blocks=.. block_size=.. gso=.." for START
 };
 
-typedef std::chrono::steady_clock clk;
-
 uint32_t get_le32(const uint8_t *p);
 uint64_t get_le64(const uint8_t *p);
 void put_le32(uint8_t *p, const uint32_t v);
 void put_le64(uint8_t *p, const uint64_t v);
 
-void set_cloexec(const int fd);
-std::string addr_str(const in_addr &a);
-
 // deadline of a SoapySDR call; a very long timeout ("forever") must not overflow the clock
 clk::time_point deadline_in(const int64_t timeoutUs);
-
-// time left until the deadline for poll(): rounded up to 1 ms, 0 when it has passed
-int ms_until(const clk::time_point &deadline);
 
 unsigned mask_channels(const unsigned mask);
 
@@ -72,49 +66,33 @@ WireFormat choose_wire(const NetConfig &cfg, const double rate, const size_t nch
  */
 bool stats_value(const std::string &line, const char *key, unsigned long long &v);
 
-// Control connection (TCP, ASCII lines)
+// Control connection (TCP, ASCII lines). Everything is called by the owner of the loop.
 class Ctrl
 {
 public:
-    Ctrl() = default;
+    explicit Ctrl(IoLoop &io);
     ~Ctrl();
     Ctrl(const Ctrl &) = delete;
     Ctrl &operator=(const Ctrl &) = delete;
 
     bool open(const NetConfig &cfg, std::string &err);
     void close();
+    bool is_open() const;  // and the board has not closed it
     bool send_all(const std::string &s);
     bool read_line(const int timeout_ms, std::string &line);
-    // Handle a readable socket while no reply is expected: logs what the board says.
-    // Returns false when the board closed the connection.
-    bool service();
 
-    int fd = -1;
-    in_addr peer = {};  // address the connection was made to
+    /**
+     * While the I/O thread runs no reply is expected: log what the board says, and call
+     * `hung_up` when it closes the connection. nullptr ends this.
+     */
+    void monitor(const std::function<void()> &hung_up);
 
-private:
-    bool pop_line(std::string &line);
-    std::string in;  // received but not consumed yet
-};
-
-// Level-triggered flag that wakes a thread blocked in poll()
-class Wake
-{
-public:
-    Wake();
-    ~Wake();
-    Wake(const Wake &) = delete;
-    Wake &operator=(const Wake &) = delete;
-
-    void set();
-    void clear();
-    int fd() const
-    {
-        return fds[0];
-    }
+    uint32_t local_address() const;
+    uint32_t peer = 0;  // address the connection was made to; stays after close()
 
 private:
-    int fds[2];
+    struct Impl;
+    std::unique_ptr<Impl> impl;
 };
 
 std::string host_from_uri(const std::string &uri);  // "" if it is not a network URI
