@@ -1,0 +1,3 @@
+# C headers with their own layout; iqnet_proto.h is a verbatim copy of the one of the kernel module
+iqnet/iqnet.h
+iqnet/iqnet_proto.h

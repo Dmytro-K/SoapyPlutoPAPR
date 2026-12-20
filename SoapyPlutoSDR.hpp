@@ -10,11 +10,20 @@
 #include <string>
 #include <vector>
 
-#include "PlutoSDR_Convert.hpp"
-#include "PlutoSDR_IqNet.hpp"
+#include "iqnet/radio.hpp"
+#include "iqnet/rx.hpp"
+#include "iqnet/tx.hpp"
 
-// CS12 sync bursts of the RX stream (pd_rx_frontend, formerly cs12_sync_frame.v)
-static constexpr uint32_t CS12_BURSTS_PER_SYNC = 262144 / 8;  // must match SYNC_PERIOD_SAMPLES
+using namespace iqnet;  // private header of the module
+
+// Data transports, device args tezuka_transport= and tezuka_tx_transport= (iio|udp).
+// udp: IQ data goes through the board's iqnet service instead of an IIO buffer; AD9361
+// control stays on libiio.
+struct IqNetConfig : public NetConfig
+{
+    bool enabled = false;     // RX over UDP
+    bool tx_enabled = false;  // TX over UDP
+};
 
 // Channels of a stream: the wire always carries A before B, the caller's buffers follow the
 // order given to setupStream().
@@ -33,9 +42,9 @@ struct StreamChannels
 class rx_streamer
 {
 public:
-    rx_streamer(const iio_device *dev, const plutosdrStreamFormat format,
-                const WireFormat wire_format, const std::vector<size_t> &channels,
-                const SoapySDR::Kwargs &args, const IqNetConfig &net = IqNetConfig());
+    rx_streamer(const iio_device *dev, const HostFormat format, const WireFormat wire_format,
+                const std::vector<size_t> &channels, const SoapySDR::Kwargs &args,
+                const IqNetConfig &net = IqNetConfig());
     ~rx_streamer();
 
     // Give up the socket or the IIO buffer for good, so that the next stream can have them even
@@ -51,11 +60,14 @@ public:
     void set_buffer_size_by_samplerate(const size_t _samplerate);
 
     // decimation in the PL, used by the next start() of the UDP transport
-    void set_decimation(const unsigned decim);
+    void set_decimation(const unsigned factor)
+    {
+        decim = factor;
+    }
 
     bool is_active() const
     {
-        return active;
+        return udp ? udp->is_started() : bool(active);
     }
 
     size_t get_mtu_size();
@@ -67,7 +79,6 @@ private:
 
     std::mutex control_mutex;  // start/stop/resize; taken before io_mutex
     std::mutex io_mutex;       // recv and everything it uses
-    std::atomic<bool> interrupted{false};
     std::atomic<bool> active{false};
     bool closed = false;  // written with both mutexes held
 
@@ -78,52 +89,21 @@ private:
     size_t byte_offset = 0;
     size_t items_in_buffer = 0;
     iio_buffer *buf;
-    const plutosdrStreamFormat format;
+    const HostFormat format;
     const WireFormat wire_format;
     const StreamChannels chans;
     const size_t nch;
     const unsigned chan_mask;
     size_t mtu_size;
 
-    // CS12 wire format
-    int recv_cs12(void *const *buffs, const size_t numElems);
-    void decode_cs12(const uint8_t *d, const size_t len);
-    bool is_sync_burst(const uint8_t *b) const;
-    void reset_cs12();
-    void clear_iq();
-    size_t output_iq(void *const *buffs, const size_t offset, const size_t numElems);
+    int recv_cs12(void *const *buffs, const size_t numElems);  // CS12 wire format
 
-    // wire CS16/CS8 items -> host format at element `offset` of the caller's buffers
-    void convert_direct(const uint8_t *src, void *const *buffs, const size_t offset,
-                        const size_t items);
+    // the caller's buffers in wire order
+    void caller_buffers(void *const *buffs, void **dst) const;
 
-    // UDP transport (PlutoSDR_IqNet.cpp)
-    struct UdpRx;
-    struct UdpRxDeleter
-    {
-        void operator()(UdpRx *p) const;
-    };
-    std::unique_ptr<UdpRx, UdpRxDeleter> udp;
-    void udp_open(const IqNetConfig &net);
-    int udp_start();
-    void udp_stop();
-    void udp_close();
-    void udp_interrupt();
-    void udp_resume();
-    int udp_recv(void *const *buffs, const size_t numElems, const long timeoutUs);
-    int udp_fill(const long long waitUs);
-    void udp_gap_cs12(const uint8_t *&data, size_t &len, const uint64_t lost, const bool restart);
-    size_t udp_mtu() const;
-    size_t udp_payload() const;
-
-    std::vector<int16_t> iq[MAX_CHANNELS];  // decoded I,Q,I,Q... per channel, equal sizes
-    size_t iq_pos = 0;                      // read position, in IQ pairs
-    std::vector<uint8_t> carry;             // undecoded tail of the previous refill
-    std::vector<uint8_t> work;              // carry + current refill
-    bool synced = false;
-    uint32_t bursts_since_sync = 0;
-    uint32_t last_counter[MAX_CHANNELS] = {0, 0};
-    bool overflow = false;
+    Cs12Decoder cs12;            // of the IIO path
+    std::unique_ptr<UdpRx> udp;  // instead of buf
+    std::atomic<unsigned> decim{1};
 };
 
 // The wire format of the IIO path is always CS16; over UDP it is the one of the device.
@@ -131,9 +111,9 @@ class tx_streamer
 {
 
 public:
-    tx_streamer(const iio_device *dev, const plutosdrStreamFormat format,
-                const WireFormat wire_format, const std::vector<size_t> &channels,
-                const SoapySDR::Kwargs &args, const IqNetConfig &net = IqNetConfig());
+    tx_streamer(const iio_device *dev, const HostFormat format, const WireFormat wire_format,
+                const std::vector<size_t> &channels, const SoapySDR::Kwargs &args,
+                const IqNetConfig &net = IqNetConfig());
     ~tx_streamer();
     void close();  // as rx_streamer::close(); does not wait for a burst to be played
     int start(const unsigned interp);
@@ -153,7 +133,7 @@ private:
     bool closed = false;       // control_mutex
     std::vector<iio_channel *> channel_list;
     const iio_device *dev;
-    const plutosdrStreamFormat format;
+    const HostFormat format;
     const StreamChannels chans;
     const size_t nch;
 
@@ -162,7 +142,7 @@ private:
     size_t items_in_buffer = 0;
     std::atomic<bool> active{false};
 
-    std::unique_ptr<iqnet::UdpTx> udp;
+    std::unique_ptr<UdpTx> udp;
 };
 
 class SoapyPlutoSDR : public SoapySDR::Device
@@ -342,32 +322,12 @@ private:
     void parse_iqnet_args(const SoapySDR::Kwargs &args);
     void parse_rate_args(const SoapySDR::Kwargs &args);
 
-    iio_channel *phy_channel(const int direction, const size_t channel) const;
-    const iqnet::Caps &board_caps();
+    const Caps &board_caps();
     void check_factor(const int direction, const unsigned factor);
     bool factor_settable(const int direction) const;
-    double min_phy_rate() const;
-    std::string plan_sample_rate(const int direction, const double rate, const unsigned factor,
-                                 long long &phy_rate, bool &x8) const;
-    void apply_sample_rate(const int direction, const double rate, const unsigned factor);
     void close_streams(const int direction);
 
-    iio_device *dev;
-    iio_device *rx_dev;
-    iio_device *tx_dev;
-    bool gainMode[MAX_CHANNELS] = {false, false};
-
-    // AD9361 attributes of one direction
-    mutable std::mutex rx_device_mutex;
-    mutable std::mutex tx_device_mutex;
-
-    // everything about sample rates, and stream activation, which fixes the factor;
-    // the arrays are indexed by direction
-    std::mutex rate_mutex;
-    std::atomic<unsigned> pl_factor[2];     // decimation / interpolation in the PL
-    double requested_rate[2] = {0.0, 0.0};  // last setSampleRate(), 0 = never called
-    bool kernel_x8[2] = {false, false};     // the FPGA data port offers the old x8 filters
-    bool kernel_x8_used[2] = {false, false};
+    std::unique_ptr<Radio> radio;
 
     std::mutex setup_mutex[2];        // setupStream, by direction
     mutable std::mutex stream_mutex;  // the members below, never held during I/O
@@ -382,6 +342,6 @@ private:
     WireFormat wire_format = WIRE_CS16;
     IqNetConfig net;
     std::mutex caps_mutex;
-    iqnet::Caps caps;
+    Caps caps;
     bool caps_known = false;
 };

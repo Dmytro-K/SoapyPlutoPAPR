@@ -1,92 +1,37 @@
 #include "SoapyPlutoSDR.hpp"
-#include "iqnet_proto.h"
-#include <algorithm>
-#include <cmath>
 #include <cstring>
 #include <sstream>
 #include <stdexcept>
-#ifdef HAS_AD9361_IIO
-#include <ad9361.h>
-#endif
 
-// One context for every open device of the process (a USB device cannot be opened twice):
-// the last one closes it.
-static iio_context *ctx = nullptr;
-static unsigned ctx_users = 0;
-static std::mutex ctx_mutex;
-
-static void release_context()
+static Direction direction_of(const int direction)
 {
-    std::lock_guard<std::mutex> lock(ctx_mutex);
-    if (--ctx_users == 0)
-    {
-        iio_context_destroy(ctx);
-        ctx = nullptr;
-    }
+    return direction == SOAPY_SDR_RX ? DIR_RX : DIR_TX;
 }
 
-static constexpr double MAX_PHY_RATE = 61.44e6;  // AD9361, both directions together
-
-// Does the FPGA data port offer the x8 decimation/interpolation of the ADI/Tezuka designs?
-// Its kernel driver reads sampling_frequency_available as an error if it does not.
-static bool has_kernel_x8(const iio_device *port, const bool output)
+static void IQNET_CALL log_to_soapy(const int level, const char *text, void *)
 {
-    const iio_channel *chn = iio_device_find_channel(port, "voltage0", output);
-    char buf[128];
-    return chn != nullptr && iio_channel_find_attr(chn, "sampling_frequency_available") &&
-           iio_channel_attr_read(chn, "sampling_frequency_available", buf, sizeof(buf)) > 0;
+    SoapySDR_log(SoapySDRLogLevel(level), text);
 }
 
 SoapyPlutoSDR::SoapyPlutoSDR(const SoapySDR::Kwargs &args)
-    : dev(nullptr), rx_dev(nullptr), tx_dev(nullptr)
 {
-    pl_factor[SOAPY_SDR_RX] = 1;
-    pl_factor[SOAPY_SDR_TX] = 1;
+    set_log(IQNET_LOG_DEBUG, log_to_soapy, nullptr);
 
     if (args.count("label") != 0)
         SoapySDR_logf(SOAPY_SDR_INFO, "Opening %s...", args.at("label").c_str());
-    std::unique_lock<std::mutex> ctx_lock(ctx_mutex);
-    if (ctx == nullptr)
+
+    std::string uri;
+    if (args.count("uri") != 0)
     {
-        if (args.count("uri") != 0)
-        {
-
-            ctx = iio_create_context_from_uri(args.at("uri").c_str());
-            SoapySDR_logf(SOAPY_SDR_INFO, "Using URI %s", args.at("uri").c_str());
-        }
-        else if (args.count("hostname") != 0)
-        {
-            ctx = iio_create_network_context(args.at("hostname").c_str());
-        }
-        else
-        {
-            ctx = iio_create_default_context();
-        }
+        uri = args.at("uri");
+        SoapySDR_logf(SOAPY_SDR_INFO, "Using URI %s", uri.c_str());
     }
-
-    if (ctx == nullptr)
+    else if (args.count("hostname") != 0)
     {
-        SoapySDR_logf(SOAPY_SDR_ERROR, "no device context found.");
-        throw std::runtime_error("no device context found");
+        uri = "ip:" + args.at("hostname");
     }
-    ctx_users++;
-    ctx_lock.unlock();
-
-    dev = iio_context_find_device(ctx, "ad9361-phy");
-    rx_dev = iio_context_find_device(ctx, "cf-ad9361-lpc");
-    tx_dev = iio_context_find_device(ctx, "cf-ad9361-dds-core-lpc");
-
-    if (dev == nullptr || rx_dev == nullptr || tx_dev == nullptr)
-    {
-        release_context();
-        SoapySDR_logf(SOAPY_SDR_ERROR, "no device found in this context.");
-        throw std::runtime_error("no device found in this context");
-    }
-
-    this->setAntenna(SOAPY_SDR_RX, 0, "A_BALANCED");
-    for (size_t chan = 0; chan < getNumChannels(SOAPY_SDR_RX); chan++)
-        this->setGainMode(SOAPY_SDR_RX, chan, false);
-    this->setAntenna(SOAPY_SDR_TX, 0, "A");
+    radio.reset(new Radio(uri));
+    radio->set_defaults();
 
     const std::string format =
         args.count("tezuka_format") != 0 ? args.at("tezuka_format") : "CS16";
@@ -95,46 +40,14 @@ SoapyPlutoSDR::SoapyPlutoSDR(const SoapySDR::Kwargs &args)
     else if (format.compare(0, 4, "CS12") == 0)
         wire_format = WireFormat::WIRE_CS12;
 
-    kernel_x8[SOAPY_SDR_RX] = has_kernel_x8(rx_dev, false);
-    kernel_x8[SOAPY_SDR_TX] = has_kernel_x8(tx_dev, true);
-
-    try
-    {
-        parse_iqnet_args(args);
-        parse_rate_args(args);
-    }
-    catch (...)
-    {
-        release_context();
-        throw;
-    }
-}
-
-// Board address for the iqnet control/data connection: the host part of an
-// "ip:<host>[:<port>]" URI, the hostname arg, or the address libiio resolved.
-static std::string iqnet_host_from_uri(const std::string &uri)
-{
-    if (uri.compare(0, 3, "ip:") != 0)
-        return "";
-    std::string host = uri.substr(3);
-    if (!host.empty() && host[0] == '[')
-    {
-        const size_t end = host.find(']');
-        return end == std::string::npos ? "" : host.substr(1, end - 1);
-    }
-    const size_t colon = host.find(':');
-    if (colon != std::string::npos && host.find(':', colon + 1) == std::string::npos)
-        host.resize(colon);  // strip ":port" (more than one ':' = bare IPv6 literal)
-    return host;
+    parse_iqnet_args(args);
+    radio->offer_factor(DIR_RX, factor_settable(SOAPY_SDR_RX));
+    radio->offer_factor(DIR_TX, factor_settable(SOAPY_SDR_TX));
+    parse_rate_args(args);
 }
 
 // upper bound for tezuka_udp_block_size (one IIO DMA block)
 static constexpr unsigned long IQNET_MAX_BLOCK_SIZE = 16ul << 20;
-
-static const char *factor_key(const int direction)
-{
-    return direction == SOAPY_SDR_RX ? "decimation" : "interpolation";
-}
 
 static unsigned long iqnet_arg_ulong(const SoapySDR::Kwargs &args, const char *key,
                                      const unsigned long min, const unsigned long max)
@@ -185,15 +98,11 @@ void SoapyPlutoSDR::parse_iqnet_args(const SoapySDR::Kwargs &args)
     if (args.count("tezuka_udp_host") != 0)
         net.host = args.at("tezuka_udp_host");
     if (net.host.empty() && args.count("uri") != 0)
-        net.host = iqnet_host_from_uri(args.at("uri"));
+        net.host = host_from_uri(args.at("uri"));
     if (net.host.empty() && args.count("hostname") != 0)
         net.host = args.at("hostname");
     if (net.host.empty())
-    {
-        const char *ip = iio_context_get_attr_value(ctx, "ip,ip-addr");
-        if (ip != nullptr)
-            net.host = ip;
-    }
+        net.host = radio->address();
     if (net.host.empty())
         throw std::runtime_error("the UDP transport needs a network device: use uri=ip:<host>, "
                                  "hostname=<host> or tezuka_udp_host=<host>");
@@ -268,7 +177,7 @@ void SoapyPlutoSDR::parse_rate_args(const SoapySDR::Kwargs &args)
 {
     for (const int direction : {SOAPY_SDR_RX, SOAPY_SDR_TX})
     {
-        const char *key = factor_key(direction);
+        const char *key = factor_name(direction_of(direction));
         if (args.count(key) != 0)
             this->writeSetting(direction, 0, key, args.at(key));
     }
@@ -279,25 +188,6 @@ SoapyPlutoSDR::~SoapyPlutoSDR(void)
     // the streams use the context
     close_streams(SOAPY_SDR_RX);
     close_streams(SOAPY_SDR_TX);
-
-    long long samplerate = 0;
-    if (kernel_x8_used[SOAPY_SDR_RX])
-    {
-        iio_channel_attr_read_longlong(iio_device_find_channel(dev, "voltage0", false),
-                                       "sampling_frequency", &samplerate);
-        iio_channel_attr_write_longlong(iio_device_find_channel(rx_dev, "voltage0", false),
-                                        "sampling_frequency", samplerate);
-    }
-
-    if (kernel_x8_used[SOAPY_SDR_TX])
-    {
-        iio_channel_attr_read_longlong(iio_device_find_channel(dev, "voltage0", true),
-                                       "sampling_frequency", &samplerate);
-        iio_channel_attr_write_longlong(iio_device_find_channel(tx_dev, "voltage0", true),
-                                        "sampling_frequency", samplerate);
-    }
-
-    release_context();
 }
 
 /*******************************************************************
@@ -325,16 +215,16 @@ SoapySDR::Kwargs SoapyPlutoSDR::getHardwareInfo(void) const
     snprintf(lib_ver, 100, "%u.%u (git tag: %s)", major, minor, git_tag);
     info["library_version"] = lib_ver;
 
-    iio_context_get_version(ctx, &major, &minor, git_tag);
+    iio_context_get_version(radio->context(), &major, &minor, git_tag);
     char backend_ver[100];
     snprintf(backend_ver, 100, "%u.%u (git tag: %s)", major, minor, git_tag);
     info["backend_version"] = backend_ver;
 
-    unsigned int nb_ctx_attrs = iio_context_get_attrs_count(ctx);
+    unsigned int nb_ctx_attrs = iio_context_get_attrs_count(radio->context());
     for (unsigned int i = 0; i < nb_ctx_attrs; i++)
     {
         const char *key, *value;
-        iio_context_get_attr(ctx, i, &key, &value);
+        iio_context_get_attr(radio->context(), i, &key, &value);
         info[key] = value;
     }
 
@@ -347,10 +237,7 @@ SoapySDR::Kwargs SoapyPlutoSDR::getHardwareInfo(void) const
 
 size_t SoapyPlutoSDR::getNumChannels(const int dir) const
 {
-    // the FPGA data port has an I and a Q channel per RF channel; an AD9361 in 1R1T mode (or
-    // an AD9363/AD9364) shows only the first pair
-    const bool tx = dir == SOAPY_SDR_TX;
-    return iio_device_find_channel(tx ? tx_dev : rx_dev, "voltage2", tx) != nullptr ? 2 : 1;
+    return radio->channels(direction_of(dir));
 }
 
 bool SoapyPlutoSDR::getFullDuplex(const int direction, const size_t channel) const
@@ -493,7 +380,7 @@ SoapySDR::ArgInfo SoapyPlutoSDR::getSensorInfo(const std::string &key) const
         std::string deviceStr = key.substr(0, dash);
         std::string channelStr = key.substr(dash + 1);
 
-        iio_device *dev = iio_context_find_device(ctx, deviceStr.c_str());
+        iio_device *dev = iio_context_find_device(radio->context(), deviceStr.c_str());
         if (!dev)
             return info;
         iio_channel *chn = iio_device_find_channel(dev, channelStr.c_str(), false);
@@ -522,7 +409,7 @@ std::string SoapyPlutoSDR::readSensor(const std::string &key) const
         std::string deviceStr = key.substr(0, dash);
         std::string channelStr = key.substr(dash + 1);
 
-        iio_device *dev = iio_context_find_device(ctx, deviceStr.c_str());
+        iio_device *dev = iio_context_find_device(radio->context(), deviceStr.c_str());
         if (!dev)
             return sensorValue;
         iio_channel *chn = iio_device_find_channel(dev, channelStr.c_str(), false);
@@ -564,13 +451,13 @@ bool SoapyPlutoSDR::factor_settable(const int direction) const
     return direction == SOAPY_SDR_RX ? net.pl : net.tx_enabled;
 }
 
-const iqnet::Caps &SoapyPlutoSDR::board_caps()
+const Caps &SoapyPlutoSDR::board_caps()
 {
     std::lock_guard<std::mutex> lock(caps_mutex);
     if (!caps_known)
     {
         std::string err;
-        if (!iqnet::query_caps(net, caps, err))
+        if (!query_caps(net, caps, err))
             throw std::runtime_error("iqnet: " + err);  // ask again next time
         caps_known = true;
         SoapySDR_logf(SOAPY_SDR_DEBUG, "iqnet board: pl=%d tx=%d decim=%u interp=%u channels=%u",
@@ -582,7 +469,7 @@ const iqnet::Caps &SoapyPlutoSDR::board_caps()
 // throws if the factor cannot be used with this device
 void SoapyPlutoSDR::check_factor(const int direction, const unsigned factor)
 {
-    const std::string key = factor_key(direction);
+    const std::string key = factor_name(direction_of(direction));
     if (factor == 1)
         return;
     if (!factor_settable(direction))
@@ -605,7 +492,7 @@ SoapySDR::ArgInfoList SoapyPlutoSDR::getSettingInfo(const int direction,
         return setArgs;
 
     SoapySDR::ArgInfo info;
-    info.key = factor_key(direction);
+    info.key = factor_name(direction_of(direction));
     info.value = "1";
     info.name = direction == SOAPY_SDR_RX ? "Decimation" : "Interpolation";
     info.description = "Factor of the filters in the FPGA. The AD9361 runs at the sample rate "
@@ -620,11 +507,11 @@ SoapySDR::ArgInfoList SoapyPlutoSDR::getSettingInfo(const int direction,
 void SoapyPlutoSDR::writeSetting(const int direction, const size_t channel, const std::string &key,
                                  const std::string &value)
 {
-    if (key != factor_key(direction))
+    if (key != factor_name(direction_of(direction)))
     {
         if (key == "decimation" || key == "interpolation")
             throw std::runtime_error(key + " is not a setting of this direction, use " +
-                                     factor_key(direction));
+                                     factor_name(direction_of(direction)));
         SoapySDR_logf(SOAPY_SDR_WARNING, "unknown setting %s ignored", key.c_str());
         return;
     }
@@ -635,8 +522,8 @@ void SoapyPlutoSDR::writeSetting(const int direction, const size_t channel, cons
     if (factor == 0)
         throw std::runtime_error("invalid " + key + "=" + value + " (1, 2, 4 or 8)");
 
-    std::lock_guard<std::mutex> lock(rate_mutex);
-    if (factor == pl_factor[direction])
+    const Radio::RateLock lock = radio->lock_rates();
+    if (factor == radio->factor(direction_of(direction)))
         return;
 
     bool active = false;
@@ -649,34 +536,15 @@ void SoapyPlutoSDR::writeSetting(const int direction, const size_t channel, cons
         throw std::runtime_error(key + " cannot be changed while the stream is active");
     check_factor(direction, factor);
 
-    // Keep the host sample rate the caller asked for. If the AD9361 cannot run at what that
-    // needs, a setSampleRate() has to follow: refusing the factor would leave no order in which
-    // both can be changed.
-    if (requested_rate[direction] > 0.0)
-    {
-        long long phy_rate = 0;
-        bool x8 = false;
-        if (plan_sample_rate(direction, requested_rate[direction], factor, phy_rate, x8).empty())
-        {
-            apply_sample_rate(direction, requested_rate[direction], factor);
-        }
-        else
-        {
-            SoapySDR_logf(SOAPY_SDR_WARNING,
-                          "%g MSPS is not possible with %s=%u: the sample rate is %g MSPS until "
-                          "setSampleRate() is called",
-                          requested_rate[direction] / 1e6, key.c_str(), factor,
-                          getSampleRate(direction, channel) * pl_factor[direction] / factor / 1e6);
-            requested_rate[direction] = 0.0;
-        }
-    }
-    pl_factor[direction] = factor;
+    radio->set_factor(lock, direction_of(direction), factor);
 }
 
 std::string SoapyPlutoSDR::readSetting(const int direction, const size_t channel,
                                        const std::string &key) const
 {
-    return key == factor_key(direction) ? std::to_string(pl_factor[direction].load()) : "";
+    return key == factor_name(direction_of(direction))
+               ? std::to_string(radio->factor(direction_of(direction)))
+               : "";
 }
 
 /*******************************************************************
@@ -696,19 +564,7 @@ std::vector<std::string> SoapyPlutoSDR::listAntennas(const int direction,
 
 void SoapyPlutoSDR::setAntenna(const int direction, const size_t channel, const std::string &name)
 {
-    if (direction == SOAPY_SDR_RX)
-    {
-        std::lock_guard<std::mutex> lock(rx_device_mutex);
-        iio_channel_attr_write(iio_device_find_channel(dev, "voltage0", false), "rf_port_select",
-                               name.c_str());
-    }
-
-    else if (direction == SOAPY_SDR_TX)
-    {
-        std::lock_guard<std::mutex> lock(tx_device_mutex);
-        iio_channel_attr_write(iio_device_find_channel(dev, "voltage0", true), "rf_port_select",
-                               name.c_str());
-    }
+    radio->set_antenna(direction_of(direction), name.c_str());
 }
 
 std::string SoapyPlutoSDR::getAntenna(const int direction, const size_t channel) const
@@ -757,47 +613,19 @@ bool SoapyPlutoSDR::hasGainMode(const int direction, const size_t channel) const
 void SoapyPlutoSDR::setGainMode(const int direction, const size_t channel, const bool automatic)
 {
     if (direction == SOAPY_SDR_RX)
-    {
-        iio_channel *chn = phy_channel(direction, channel);
-        std::lock_guard<std::mutex> lock(rx_device_mutex);
-        gainMode[channel] = automatic;
-        iio_channel_attr_write(chn, "gain_control_mode", automatic ? "slow_attack" : "manual");
-    }
+        radio->set_agc(channel, automatic ? IQNET_AGC_SLOW : IQNET_AGC_OFF);
 }
 
 bool SoapyPlutoSDR::getGainMode(const int direction, const size_t channel) const
 {
-    return direction == SOAPY_SDR_RX && channel < MAX_CHANNELS && gainMode[channel];
-}
-
-// AD9361 channel with the gain of one RF channel
-iio_channel *SoapyPlutoSDR::phy_channel(const int direction, const size_t channel) const
-{
-    const std::string name = "voltage" + std::to_string(channel);
-    iio_channel *chn = channel < getNumChannels(direction)
-                           ? iio_device_find_channel(dev, name.c_str(), direction == SOAPY_SDR_TX)
-                           : nullptr;
-    if (chn == nullptr)
-        throw std::runtime_error("the device has no channel " + std::to_string(channel));
-    return chn;
+    int mode = IQNET_AGC_OFF;
+    return direction == SOAPY_SDR_RX && radio->get_agc(channel, mode) == 0 &&
+           mode != IQNET_AGC_OFF;
 }
 
 void SoapyPlutoSDR::setGain(const int direction, const size_t channel, const double value)
 {
-    long long gain = (long long)value;
-    iio_channel *chn = phy_channel(direction, channel);
-    if (direction == SOAPY_SDR_RX)
-    {
-        std::lock_guard<std::mutex> lock(rx_device_mutex);
-        iio_channel_attr_write_longlong(chn, "hardwaregain", gain);
-    }
-
-    else if (direction == SOAPY_SDR_TX)
-    {
-        std::lock_guard<std::mutex> lock(tx_device_mutex);
-        gain = gain - 89;
-        iio_channel_attr_write_longlong(chn, "hardwaregain", gain);
-    }
+    radio->set_gain(direction_of(direction), channel, value);
 }
 
 void SoapyPlutoSDR::setGain(const int direction, const size_t channel, const std::string &name,
@@ -809,28 +637,9 @@ void SoapyPlutoSDR::setGain(const int direction, const size_t channel, const std
 double SoapyPlutoSDR::getGain(const int direction, const size_t channel,
                               const std::string &name) const
 {
-    long long gain = 0;
-    iio_channel *chn = phy_channel(direction, channel);
-
-    if (direction == SOAPY_SDR_RX)
-    {
-
-        std::lock_guard<std::mutex> lock(rx_device_mutex);
-
-        if (iio_channel_attr_read_longlong(chn, "hardwaregain", &gain) != 0)
-            return 0;
-    }
-
-    else if (direction == SOAPY_SDR_TX)
-    {
-
-        std::lock_guard<std::mutex> lock(tx_device_mutex);
-
-        if (iio_channel_attr_read_longlong(chn, "hardwaregain", &gain) != 0)
-            return 0;
-        gain = gain + 89;
-    }
-    return double(gain);
+    double gain = 0.0;
+    radio->get_gain(direction_of(direction), channel, gain);
+    return gain;
 }
 
 SoapySDR::Range SoapyPlutoSDR::getGainRange(const int direction, const size_t channel,
@@ -849,49 +658,15 @@ void SoapyPlutoSDR::setFrequency(const int direction, const size_t channel,
                                  const std::string &name, const double frequency,
                                  const SoapySDR::Kwargs &args)
 {
-    long long freq = (long long)frequency;
-    if (direction == SOAPY_SDR_RX)
-    {
-
-        std::lock_guard<std::mutex> lock(rx_device_mutex);
-        iio_channel_attr_write_longlong(iio_device_find_channel(dev, "altvoltage0", true),
-                                        "frequency", freq);
-    }
-
-    else if (direction == SOAPY_SDR_TX)
-    {
-        std::lock_guard<std::mutex> lock(tx_device_mutex);
-        iio_channel_attr_write_longlong(iio_device_find_channel(dev, "altvoltage1", true),
-                                        "frequency", freq);
-    }
+    radio->set_frequency(direction_of(direction), frequency);
 }
 
 double SoapyPlutoSDR::getFrequency(const int direction, const size_t channel,
                                    const std::string &name) const
 {
-    long long freq = 0;
-
-    if (direction == SOAPY_SDR_RX)
-    {
-
-        std::lock_guard<std::mutex> lock(rx_device_mutex);
-
-        if (iio_channel_attr_read_longlong(iio_device_find_channel(dev, "altvoltage0", true),
-                                           "frequency", &freq) != 0)
-            return 0;
-    }
-
-    else if (direction == SOAPY_SDR_TX)
-    {
-
-        std::lock_guard<std::mutex> lock(tx_device_mutex);
-
-        if (iio_channel_attr_read_longlong(iio_device_find_channel(dev, "altvoltage1", true),
-                                           "frequency", &freq) != 0)
-            return 0;
-    }
-
-    return double(freq);
+    double hz = 0.0;
+    radio->get_frequency(direction_of(direction), hz);
+    return hz;
 }
 
 SoapySDR::ArgInfoList SoapyPlutoSDR::getFrequencyArgsInfo(const int direction,
@@ -920,109 +695,16 @@ SoapySDR::RangeList SoapyPlutoSDR::getFrequencyRange(const int direction, const 
 /*******************************************************************
  * Sample Rate API
  ******************************************************************/
-// lowest rate the AD9361 itself can run at
-double SoapyPlutoSDR::min_phy_rate() const
-{
-#ifdef HAS_AD9361_IIO
-    return 25e6 / 48;  // ad9361_set_bb_rate() loads a x4 FIR if needed
-#else
-    return 25e6 / 12;
-#endif
-}
-
-static std::string rate_order_hint(const int direction, const bool settable)
-{
-    return settable ? std::string("; to change both, set ") + factor_key(direction) +
-                          " first, then the rate"
-                    : "";
-}
-
 void SoapyPlutoSDR::setSampleRate(const int direction, const size_t channel, const double rate)
 {
-    std::lock_guard<std::mutex> lock(rate_mutex);
-    apply_sample_rate(direction, rate, pl_factor[direction]);
-    requested_rate[direction] = rate;
-}
+    const Radio::RateLock lock = radio->lock_rates();
+    radio->set_rate(lock, direction_of(direction), rate);
 
-// The AD9361 rate for `rate` samples per second on the host, and whether the x8 filters of old
-// designs are needed for it. Returns what is wrong with the rate, or an empty string.
-std::string SoapyPlutoSDR::plan_sample_rate(const int direction, const double rate,
-                                            const unsigned factor, long long &phy_rate,
-                                            bool &x8) const
-{
-    const double wanted = rate * factor;
-    const double min = min_phy_rate();
-
-    if (!(wanted > 0.0) || std::round(wanted) > MAX_PHY_RATE)
-    {
-        std::ostringstream msg;
-        msg << "sample rate " << rate / 1e6 << " MSPS with " << factor_key(direction) << "="
-            << factor << " needs the AD9361 at " << wanted / 1e6 << " MSPS; it supports at most "
-            << MAX_PHY_RATE / 1e6 << rate_order_hint(direction, factor_settable(direction));
-        return msg.str();
-    }
-
-    // note that there are some gaps and rounding errors since we get truncated values from IIO
-    // e.g. 25e6/12 = 2083333.333 is read as 2083333 but written as 2083334
-    const double slack = 8.0;
-    x8 = wanted < min - slack && factor == 1 && kernel_x8[direction];
-    const double phy = x8 ? wanted * 8 : wanted;
-    if (phy < min - slack)
-    {
-        std::ostringstream msg;
-        msg << "sample rate " << rate / 1e6 << " MSPS with " << factor_key(direction) << "="
-            << factor << " is too low: the AD9361 runs at " << min / 1e6 << " MSPS or more"
-            << rate_order_hint(direction, factor_settable(direction));
-        return msg.str();
-    }
-    phy_rate = (long long)std::max(std::round(phy), std::ceil(min));
-    return "";
-}
-
-// Program the AD9361 for `rate` samples per second on the host. rate_mutex is held.
-// Throws before changing anything if the AD9361 cannot run at the rate this needs.
-void SoapyPlutoSDR::apply_sample_rate(const int direction, const double rate,
-                                      const unsigned factor)
-{
-    const bool tx = direction == SOAPY_SDR_TX;
-    long long samplerate = 0;
-    bool x8 = false;
-    const std::string error = plan_sample_rate(direction, rate, factor, samplerate, x8);
-    if (!error.empty())
-        throw std::runtime_error(error);
-
-    iio_channel_attr_write_longlong(iio_device_find_channel(dev, "voltage0", tx),
-                                    "sampling_frequency", samplerate);
-
-#ifdef HAS_AD9361_IIO
-    if (ad9361_set_bb_rate(dev, (unsigned long)samplerate))
-        SoapySDR_logf(SOAPY_SDR_ERROR, "Unable to set BB rate.");
-#endif
-
-    // FPGA data port rate must be set AFTER ad9361_set_bb_rate() which
-    // reconfigures the entire decimation chain and resets the FPGA rate.
-    if (kernel_x8[direction])
-        iio_channel_attr_write_longlong(
-            iio_device_find_channel(tx ? tx_dev : rx_dev, "voltage0", tx), "sampling_frequency",
-            x8 ? samplerate / 8 : samplerate);
-    kernel_x8_used[direction] = x8;
-
-    // the AD9361 has one rate for both directions
-    const int other = tx ? SOAPY_SDR_RX : SOAPY_SDR_TX;
-    if (requested_rate[other] > 0.0)
-    {
-        const double now = this->getSampleRate(other, 0);
-        if (std::fabs(now - requested_rate[other]) > 1e-4 * requested_rate[other])
-            SoapySDR_logf(SOAPY_SDR_WARNING,
-                          "the AD9361 has one sample rate: this changed the %s rate to %g MSPS",
-                          tx ? "RX" : "TX", now / 1e6);
-    }
-
-    if (!tx)
+    if (direction == SOAPY_SDR_RX)
     {
         std::shared_ptr<rx_streamer> stream;
         {
-            std::lock_guard<std::mutex> lock(stream_mutex);
+            std::lock_guard<std::mutex> streams(stream_mutex);
             stream = rx_stream;
         }
         if (stream)
@@ -1032,24 +714,16 @@ void SoapyPlutoSDR::apply_sample_rate(const int direction, const double rate,
 
 double SoapyPlutoSDR::getSampleRate(const int direction, const size_t channel) const
 {
-    // the rate of the data port includes the x8 filters, if the kernel offers them
-    const bool tx = direction == SOAPY_SDR_TX;
-    const iio_device *source = !kernel_x8[direction] ? dev : tx ? tx_dev : rx_dev;
-    long long samplerate = 0;
-    if (iio_channel_attr_read_longlong(iio_device_find_channel(source, "voltage0", tx),
-                                       "sampling_frequency", &samplerate) != 0)
-        return 0;
-
-    return double(samplerate) / pl_factor[direction];
+    return radio->rate(direction_of(direction));
 }
 
 std::vector<double> SoapyPlutoSDR::listSampleRates(const int direction, const size_t channel) const
 {
     std::vector<double> options;
-    const double factor = pl_factor[direction];
+    const double factor = radio->factor(direction_of(direction));
 
     for (int i = 1; i <= 61; i++)
-        if (i * 1e6 >= min_phy_rate())
+        if (i * 1e6 >= radio->min_phy_rate())
             options.push_back(i * 1e6 / factor);
     options.push_back(MAX_PHY_RATE / factor);
     return (options);
@@ -1058,52 +732,21 @@ std::vector<double> SoapyPlutoSDR::listSampleRates(const int direction, const si
 SoapySDR::RangeList SoapyPlutoSDR::getSampleRateRange(const int direction,
                                                       const size_t channel) const
 {
-    const double factor = pl_factor[direction];
-    const double min = min_phy_rate() / (factor == 1 && kernel_x8[direction] ? 8 : factor);
-    return SoapySDR::RangeList(1, SoapySDR::Range(min, MAX_PHY_RATE / factor));
+    double min = 0.0, max = 0.0;
+    radio->rate_range(direction_of(direction), min, max);
+    return SoapySDR::RangeList(1, SoapySDR::Range(min, max));
 }
 
 void SoapyPlutoSDR::setBandwidth(const int direction, const size_t channel, const double bw)
 {
-    long long bandwidth = (long long)bw;
-    if (direction == SOAPY_SDR_RX)
-    {
-        std::lock_guard<std::mutex> lock(rx_device_mutex);
-        iio_channel_attr_write_longlong(iio_device_find_channel(dev, "voltage0", false),
-                                        "rf_bandwidth", bandwidth);
-    }
-
-    else if (direction == SOAPY_SDR_TX)
-    {
-        std::lock_guard<std::mutex> lock(tx_device_mutex);
-        iio_channel_attr_write_longlong(iio_device_find_channel(dev, "voltage0", true),
-                                        "rf_bandwidth", bandwidth);
-    }
+    radio->set_bandwidth(direction_of(direction), bw);  // 0 = automatic
 }
 
 double SoapyPlutoSDR::getBandwidth(const int direction, const size_t channel) const
 {
-    long long bandwidth = 0;
-
-    if (direction == SOAPY_SDR_RX)
-    {
-        std::lock_guard<std::mutex> lock(rx_device_mutex);
-
-        if (iio_channel_attr_read_longlong(iio_device_find_channel(dev, "voltage0", false),
-                                           "rf_bandwidth", &bandwidth) != 0)
-            return 0;
-    }
-
-    else if (direction == SOAPY_SDR_TX)
-    {
-        std::lock_guard<std::mutex> lock(tx_device_mutex);
-
-        if (iio_channel_attr_read_longlong(iio_device_find_channel(dev, "voltage0", true),
-                                           "rf_bandwidth", &bandwidth) != 0)
-            return 0;
-    }
-
-    return double(bandwidth);
+    double bw = 0.0;
+    radio->get_bandwidth(direction_of(direction), bw);
+    return bw;
 }
 
 std::vector<double> SoapyPlutoSDR::listBandwidths(const int direction, const size_t channel) const

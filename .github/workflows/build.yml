@@ -17,7 +17,7 @@ jobs:
       - uses: melusina-org/setup-macports@v1
       - name: Install ports
         run: |
-          sudo port install SoapySDR libusb libiio libad9361-iio
+          sudo port install SoapySDR libusb libiio libad9361-iio libuv
       - name: Configure
         run: cmake -B build
       - name: Build
@@ -38,7 +38,7 @@ jobs:
           brew update
           brew install --force python@3.13 || :
           brew link --overwrite python@3.13 || :
-          brew install soapysdr libusb libiio libad9361-iio
+          brew install soapysdr libusb libiio libad9361-iio libuv
       - name: Configure
         run: cmake -B build
       - name: Build
@@ -62,7 +62,7 @@ jobs:
           brew install --force python@3.13 || :
           brew link --overwrite python@3.13 || :
           pip3 install --break-system-packages setuptools
-          brew install soapysdr libusb libiio libad9361
+          brew install soapysdr libusb libiio libad9361 libuv
       - name: Configure
         run: cmake -B build
       - name: Build
@@ -81,7 +81,7 @@ jobs:
         run: |
           sudo apt-get update -q -y
           sudo apt-get install -y --no-install-recommends cmake ninja-build
-          sudo apt-get install -q -y libsoapysdr-dev libusb-1.0-0-dev libiio-dev libad9361-dev
+          sudo apt-get install -q -y libsoapysdr-dev libusb-1.0-0-dev libiio-dev libad9361-dev libuv1-dev
       - name: Configure
         run: cmake -GNinja -B build
       - name: Build

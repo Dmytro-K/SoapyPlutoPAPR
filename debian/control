@@ -7,7 +7,8 @@ Build-Depends:
     cmake,
     libiio-dev,
     libad9361-dev,
-    libsoapysdr-dev
+    libsoapysdr-dev,
+    libuv1-dev
 Standards-Version: 4.5.0
 Homepage: https://github.com/pothosware/SoapyPlutoSDR/wiki
 Vcs-Git: https://github.com/pothosware/SoapyPlutoSDR.git

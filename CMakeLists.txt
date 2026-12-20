@@ -80,6 +80,10 @@ if(LibUSB_FOUND)
     add_compile_options($<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wno-zero-length-array>)
 endif()
 
+########################################################################
+# the streaming core, and the C library on top of it: iqnet/iqnet.h
+########################################################################
+add_subdirectory(iqnet)
 
 SOAPY_SDR_MODULE_UTIL(
     TARGET TezukaSupport
@@ -87,10 +91,8 @@ SOAPY_SDR_MODULE_UTIL(
     PlutoSDR_Registration.cpp
     PlutoSDR_Settings.cpp
     PlutoSDR_Streaming.cpp
-    PlutoSDR_Convert.cpp
-    PlutoSDR_IqNet.cpp
-    PlutoSDR_IqNetTx.cpp
-    LIBRARIES ${PLUTOSDR_LIBS}
+    iqnet/iio_link.cpp
+    LIBRARIES iqnet_core ${PLUTOSDR_LIBS}
 )
 
 ########################################################################

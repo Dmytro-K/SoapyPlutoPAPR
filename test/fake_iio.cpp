@@ -1,5 +1,11 @@
 // SPDX-License-Identifier: MIT
 // The part of libiio and libad9361 the module uses, without any hardware behind it.
+//
+// With FAKE_IIO_STATE=<file> in the environment the settings are kept in this file, so they
+// survive the context and other processes see them: fake_board_server runs at the sample rate,
+// and a test can look up the frequency. One setting per line, the last line is "end":
+//   phy_rate=30720000
+//   ad9361-phy|altvoltage0|out|frequency=433920000
 
 #include "fake_iio.hpp"
 
@@ -9,6 +15,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <iio.h>
 #include <map>
 #include <memory>
@@ -51,6 +58,69 @@ struct iio_buffer
 };
 
 static iio_context *current = nullptr;
+
+// what a board that has just booted says; the port is not there until it has been selected
+static void set_initial_values(iio_context *c)
+{
+    for (const auto &chn : c->phy.channels)
+    {
+        if (chn->id == "altvoltage0" || chn->id == "altvoltage1")
+        {
+            chn->attrs["frequency"] = chn->id == "altvoltage0" ? "2400000000" : "2450000000";
+            chn->attrs["powerdown"] = "1";
+            continue;
+        }
+        chn->attrs["rf_bandwidth"] = "18000000";
+        chn->attrs["rf_bandwidth_available"] =
+            chn->output ? "[200000 1 40000000]" : "[200000 1 56000000]";
+        chn->attrs["hardwaregain"] = chn->output ? "-10" : "30";
+        if (!chn->output)
+            chn->attrs["gain_control_mode"] = "slow_attack";
+    }
+}
+
+static const char *state_file()
+{
+    const char *const name = getenv("FAKE_IIO_STATE");
+    return name != nullptr && *name != 0 ? name : nullptr;
+}
+
+static void load_state(iio_context *c)
+{
+    if (state_file() == nullptr)
+        return;
+    std::ifstream in(state_file());
+    std::string line;
+    while (std::getline(in, line) && line != "end")
+    {
+        const size_t value = line.find('=');
+        if (value == std::string::npos)
+            continue;
+        if (line.compare(0, value, "phy_rate") == 0)
+            fake_iio.phy_rate = atoll(line.c_str() + value + 1);
+        for (iio_device *d : {&c->phy, &c->rx, &c->tx})
+            for (const auto &chn : d->channels)
+            {
+                const std::string key = d->name + "|" + chn->id + (chn->output ? "|out|" : "|in|");
+                if (line.compare(0, key.size(), key) == 0)
+                    chn->attrs[line.substr(key.size(), value - key.size())] =
+                        line.substr(value + 1);
+            }
+    }
+}
+
+static void save_state()
+{
+    if (state_file() == nullptr || current == nullptr)
+        return;
+    std::string text = "phy_rate=" + std::to_string(fake_iio.phy_rate) + "\n";
+    for (const iio_device *d : {&current->phy, &current->rx, &current->tx})
+        for (const auto &chn : d->channels)
+            for (const auto &attr : chn->attrs)
+                text += d->name + "|" + chn->id + (chn->output ? "|out|" : "|in|") + attr.first +
+                        "=" + attr.second + "\n";
+    std::ofstream(state_file(), std::ios::trunc) << text << "end\n";
+}
 
 static bool is_rate(const char *attr)
 {
@@ -100,6 +170,8 @@ extern "C"
             current->rx.add("voltage" + std::to_string(i), false);
             current->tx.add("voltage" + std::to_string(i), true);
         }
+        set_initial_values(current);
+        load_state(current);
         return current;
     }
 
@@ -204,16 +276,20 @@ extern "C"
         return name;  // like the kernel, which has the file but may fail to read it
     }
 
-    ssize_t iio_channel_attr_read(const iio_channel *, const char *attr, char *dst, size_t len)
+    ssize_t iio_channel_attr_read(const iio_channel *c, const char *attr, char *dst, size_t len)
     {
-        if (strcmp(attr, "sampling_frequency_available") != 0 || !fake_iio.x8_offered)
-            return -ENODEV;
-        return snprintf(dst, len, "%lld %lld", fake_iio.phy_rate, fake_iio.phy_rate / 8);
+        if (strcmp(attr, "sampling_frequency_available") == 0)
+            return fake_iio.x8_offered
+                       ? snprintf(dst, len, "%lld %lld", fake_iio.phy_rate, fake_iio.phy_rate / 8)
+                       : -ENODEV;
+        const auto it = c->attrs.find(attr);
+        return it == c->attrs.end() ? -ENOENT : snprintf(dst, len, "%s", it->second.c_str());
     }
 
     ssize_t iio_channel_attr_write(const iio_channel *c, const char *attr, const char *src)
     {
         const_cast<iio_channel *>(c)->attrs[attr] = src;
+        save_state();
         return ssize_t(strlen(src));
     }
 
@@ -248,6 +324,7 @@ extern "C"
                 return -EINVAL;
             else
                 (c->output ? fake_iio.x8_tx : fake_iio.x8_rx) = val < fake_iio.phy_rate;
+            save_state();
             return 0;
         }
         iio_channel_attr_write(c, attr, std::to_string(val).c_str());
@@ -259,6 +336,7 @@ extern "C"
         if (rate < 520833 || rate > 61440000)
             return -EINVAL;
         fake_iio.phy_rate = (long long)rate;
+        save_state();
         return 0;
     }
 
@@ -305,6 +383,41 @@ extern "C"
         fake_iio.tx_pushes++;
         std::fill(b->data.begin(), b->data.end(), 0xAA);  // stale data must not go out again
         return ssize_t(b->data.size());
+    }
+
+    void iio_strerror(int err, char *dst, size_t len)
+    {
+        snprintf(dst, len, "%s", strerror(err));
+    }
+
+    iio_scan_context *iio_create_scan_context(const char *, unsigned int)
+    {
+        return reinterpret_cast<iio_scan_context *>(&fake_iio);
+    }
+
+    void iio_scan_context_destroy(iio_scan_context *)
+    {
+    }
+
+    ssize_t iio_scan_context_get_info_list(iio_scan_context *, iio_context_info ***list)
+    {
+        static iio_context_info *one[] = {reinterpret_cast<iio_context_info *>(&fake_iio)};
+        *list = one;
+        return 1;
+    }
+
+    void iio_context_info_list_free(iio_context_info **)
+    {
+    }
+
+    const char *iio_context_info_get_description(const iio_context_info *)
+    {
+        return "127.0.0.1 (Fake PlutoSDR)";
+    }
+
+    const char *iio_context_info_get_uri(const iio_context_info *)
+    {
+        return "ip:127.0.0.1";
     }
 
     void *iio_buffer_start(const iio_buffer *b)

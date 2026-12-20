@@ -1,23 +1,27 @@
 // SPDX-License-Identifier: MIT
-// See PlutoSDR_Convert.hpp. Wire CS16 and CS8 are little-endian, like every host this
+// See convert.hpp. Wire CS16 and CS8 are little-endian, like every host this
 // module supports, so those words are copied as they are.
 
-#include "PlutoSDR_Convert.hpp"
+#include "convert.hpp"
 
 #include <algorithm>
 #include <cstring>
 
-size_t host_elem_size(const plutosdrStreamFormat format)
+namespace iqnet
+{
+
+size_t host_elem_size(const HostFormat format)
 {
     switch (format)
     {
-        case PLUTO_SDR_CF32:
+        case HOST_CF32:
             return 2 * sizeof(float);
-        case PLUTO_SDR_CS16:
+        case HOST_CS16:
+        case HOST_CS16_FULL:
             return 2 * sizeof(int16_t);
-        case PLUTO_SDR_CS12:
+        case HOST_CS12:
             return 3;
-        case PLUTO_SDR_CS8:
+        case HOST_CS8:
             return 2 * sizeof(int8_t);
     }
     return 0;
@@ -115,20 +119,26 @@ void rx_unpack(const WireFormat wire, const uint8_t *src, const size_t nch, cons
     }
 }
 
-void rx_to_host(const plutosdrStreamFormat format, const int16_t *iq, void *dst, const size_t n)
+void rx_to_host(const HostFormat format, const int16_t *iq, void *dst, const size_t n)
 {
     switch (format)
     {
-        case PLUTO_SDR_CF32: {
+        case HOST_CF32: {
             float *out = (float *)dst;
             for (size_t k = 0; k < 2 * n; k++)
                 out[k] = float(iq[k]) * (1.0f / 2048.0f);
             break;
         }
-        case PLUTO_SDR_CS16:
+        case HOST_CS16:
             memcpy(dst, iq, n * 4);
             break;
-        case PLUTO_SDR_CS12: {
+        case HOST_CS16_FULL: {
+            int16_t *out = (int16_t *)dst;
+            for (size_t k = 0; k < 2 * n; k++)
+                out[k] = int16_t(iq[k] * 16);
+            break;
+        }
+        case HOST_CS12: {
             // byte0 = i[7:0]; byte1 = {q[3:0], i[11:8]}; byte2 = q[11:4]
             uint8_t *out = (uint8_t *)dst;
             for (size_t k = 0; k < n; k++)
@@ -141,7 +151,7 @@ void rx_to_host(const plutosdrStreamFormat format, const int16_t *iq, void *dst,
             }
             break;
         }
-        case PLUTO_SDR_CS8: {
+        case HOST_CS8: {
             int8_t *out = (int8_t *)dst;
             for (size_t k = 0; k < 2 * n; k++)
                 out[k] = int8_t(iq[k] >> 4);
@@ -150,11 +160,11 @@ void rx_to_host(const plutosdrStreamFormat format, const int16_t *iq, void *dst,
     }
 }
 
-void rx_convert(const WireFormat wire, const plutosdrStreamFormat format, const uint8_t *src,
+void rx_convert(const WireFormat wire, const HostFormat format, const uint8_t *src,
                 const size_t nch, void *const *dst, const size_t n)
 {
-    if (nch == 1 && ((wire == WIRE_CS16 && format == PLUTO_SDR_CS16) ||
-                     (wire == WIRE_CS8 && format == PLUTO_SDR_CS8)))
+    if (nch == 1 &&
+        ((wire == WIRE_CS16 && format == HOST_CS16) || (wire == WIRE_CS8 && format == HOST_CS8)))
     {
         memcpy(dst[0], src, n * wire_unit_bytes(wire, 1));
         return;
@@ -181,12 +191,12 @@ static inline int16_t round_shift(const int v, const int shift, const int max)
     return int16_t((limited + (1 << (shift - 1))) >> shift);
 }
 
-void tx_from_host(const WireFormat wire, const plutosdrStreamFormat format, const void *src,
-                  int16_t *iq, const size_t n)
+void tx_from_host(const WireFormat wire, const HostFormat format, const void *src, int16_t *iq,
+                  const size_t n)
 {
     switch (format)
     {
-        case PLUTO_SDR_CF32: {
+        case HOST_CF32: {
             const float max = wire == WIRE_CS16 ? 32767.0f : wire == WIRE_CS12 ? 2047.0f : 127.0f;
             const float *s = (const float *)src;
             for (size_t k = 0; k < 2 * n; k++)
@@ -199,7 +209,8 @@ void tx_from_host(const WireFormat wire, const plutosdrStreamFormat format, cons
             }
             break;
         }
-        case PLUTO_SDR_CS16: {
+        case HOST_CS16:
+        case HOST_CS16_FULL: {
             const int16_t *s = (const int16_t *)src;
             if (wire == WIRE_CS16)
                 memcpy(iq, s, n * 4);
@@ -211,7 +222,7 @@ void tx_from_host(const WireFormat wire, const plutosdrStreamFormat format, cons
                     iq[k] = round_shift(s[k], 8, 32767 - 128);
             break;
         }
-        case PLUTO_SDR_CS12: {
+        case HOST_CS12: {
             const uint8_t *s = (const uint8_t *)src;
             // left-aligned first, so that the sign is in place
             for (size_t k = 0; k < n; k++)
@@ -227,7 +238,7 @@ void tx_from_host(const WireFormat wire, const plutosdrStreamFormat format, cons
                     iq[k] = round_shift(iq[k], 8, 32767 - 128);
             break;
         }
-        case PLUTO_SDR_CS8: {
+        case HOST_CS8: {
             const int8_t *s = (const int8_t *)src;
             const int gain = wire == WIRE_CS16 ? 256 : wire == WIRE_CS12 ? 16 : 1;
             for (size_t k = 0; k < 2 * n; k++)
@@ -291,7 +302,7 @@ void tx_pack(const WireFormat wire, const int16_t *const *iq, const size_t nch, 
     }
 }
 
-void tx_convert_cs16(const plutosdrStreamFormat format, const void *const *src, const size_t nch,
+void tx_convert_cs16(const HostFormat format, const void *const *src, const size_t nch,
                      uint8_t *dst, const size_t n)
 {
     const size_t elem = host_elem_size(format);
@@ -305,3 +316,5 @@ void tx_convert_cs16(const plutosdrStreamFormat format, const void *const *src, 
         tx_pack(WIRE_CS16, rails, nch, dst + done * 4 * nch, k);
     }
 }
+
+}  // namespace iqnet

@@ -17,6 +17,25 @@ sudo make install
 - [libiio](https://github.com/analogdevicesinc/libiio)
 - [libad9361](https://github.com/analogdevicesinc/libad9361-iio)
 - [SoapySDR](https://github.com/pothosware/SoapySDR)
+- [libuv](https://libuv.org)
+
+## Layout
+
+| Path | What it is |
+|---|---|
+| `PlutoSDR_*.cpp`, `SoapyPlutoSDR.hpp` | the SoapySDR module: device arguments, settings, the IIO data path |
+| `iqnet/` | the core without SoapySDR: streams over UDP, sample conversion, control of the AD9361 |
+| `iqnet/iqnet.h` | C interface of the core, for programs that do not use SoapySDR |
+| `iqnet/iqnet_proto.h` | the protocol, a verbatim copy of the header of the kernel module |
+| `test/` | tests on localhost, with a software model of the board and a fake libiio |
+
+The build makes two libraries:
+
+- `libTezukaSupport.so`, the SoapySDR module. The core is linked into it.
+- `libiqnet.so.1`, the C library. It is installed with `iqnet.h`. It loads libiio and libad9361
+  when a device is opened, so it can be used without them: streaming still works, control of the
+  radio does not. The environment variables `IQNET_LIBIIO` and `IQNET_LIBAD9361` name other files.
+  `cmake -DIQNET_SHARED=OFF` leaves this library out.
 
 ## Documentation
 
@@ -46,13 +65,13 @@ it's recommended that you adjust the `xo_correction` value with the observed PPM
 Everything over the FPGA streamer, in both directions, on one line:
 
 ```
-SoapySDRUtil --args="driver=tezuka,hostname=10.10.11.20,tezuka_transport=udp,tezuka_udp_path=pl,tezuka_format=CS12" --rate=10e6 --direction=RX
-SoapySDRUtil --args="driver=tezuka,hostname=10.10.11.20,tezuka_transport=udp,tezuka_udp_path=pl,tezuka_format=CS12" --rate=10e6 --direction=TX
-SoapySDRUtil --args="driver=tezuka,hostname=10.10.11.20,tezuka_transport=udp,tezuka_udp_path=pl,tezuka_format=CS8,decimation=8" --rate=1e6 --channels=0,1 --direction=RX
+SoapySDRUtil --args="driver=tezuka,hostname=192.168.1.20,tezuka_transport=udp,tezuka_udp_path=pl,tezuka_format=CS12" --rate=10e6 --direction=RX
+SoapySDRUtil --args="driver=tezuka,hostname=192.168.1.20,tezuka_transport=udp,tezuka_udp_path=pl,tezuka_format=CS12" --rate=10e6 --direction=TX
+SoapySDRUtil --args="driver=tezuka,hostname=192.168.1.20,tezuka_transport=udp,tezuka_udp_path=pl,tezuka_format=CS8,decimation=8" --rate=1e6 --channels=0,1 --direction=RX
 sudo sysctl -w net.core.rmem_max=33554432
 ```
 
-Only the IQ data moves to UDP (see `iqnet_proto.h`); AD9361 control (frequency, gain, sample
+Only the IQ data moves to UDP (see `iqnet/iqnet_proto.h`); AD9361 control (frequency, gain, sample
 rate) stays on libiio. The host connects to TCP port 30433 of the board on `activateStream()`,
 once per direction, and closes the connection on `deactivateStream()`. `readStream()`,
 `writeStream()` and `readStreamStatus()` may run in different threads at the same time, and
@@ -119,6 +138,12 @@ device or `setupStream()` fails with a message that says so. Boards without the 
 still stream channel 0 over UDP as before. The board serves four control connections at a time; if
 all are taken, the error says so and the next call asks again.
 
+### Bandwidth
+
+`setBandwidth()` sets the analog filter of the AD9361. A value it does not offer is limited to the
+nearest one (200 kHz to 56 MHz for RX, to 40 MHz for TX). With 0 the bandwidth follows the sample
+rate of this direction, also after later changes of the rate, until a number is set.
+
 ### RX over UDP
 
 Lost data is reported once per gap as `SOAPY_SDR_OVERFLOW`, whether datagrams were lost in the
@@ -165,6 +190,18 @@ build/test/tezuka_bench
 
 `tezuka_bench` prints the throughput of the sample conversion and of `writeStream()`.
 
+`fake_board_server` is the model of the board as a program. It runs a command, for example a test
+of a program that uses `libiqnet`, and tells it the port of the board in `IQNET_TEST_PORT`:
+
+```
+export IQNET_LIBIIO=$PWD/build/test/libfake_iio.so IQNET_LIBAD9361=$PWD/build/test/libfake_iio.so
+build/test/fake_board_server --tx-file played.iq --rx-gap 1000:2 -- my_test
+```
+
+RX is a sawtooth or a tone at the sample rate that was set, TX is played at this rate and can be
+written to a file, and faults can be caused at any time. `fake_board_server --help` lists
+everything.
+
 ## PothosSDR
 
 Note that installation with PothosSDR is optional as "PlutoSDR SoapySDR binding (experimental)" and not selected by default.
@@ -175,4 +212,6 @@ and [libiio#586](https://github.com/analogdevicesinc/libiio/issues/586)
 
 ## Licensing information
 
-GNU LESSER GENERAL PUBLIC LICENSE Version 2.1, February 1999
+GNU LESSER GENERAL PUBLIC LICENSE Version 2.1, February 1999, for the SoapySDR module as a whole.
+The files in `iqnet/` and `test/`, and other files that say `SPDX-License-Identifier: MIT`, are
+under the MIT license.

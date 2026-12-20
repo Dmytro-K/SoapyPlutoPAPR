@@ -1503,6 +1503,36 @@ static void test_capabilities()
     printf("capabilities and channels\n");
 }
 
+static void test_radio_defaults()
+{
+    context = "radio defaults";
+    fake_iio.reset();
+    const Dev dev = open_device("tezuka_format=CS16");
+    const auto attr = [](const char *channel, const bool output, const char *name) {
+        return fake_iio.attr("ad9361-phy", channel, output, name);
+    };
+    // the module sets up the radio when it is opened
+    CHECK(attr("voltage0", false, "rf_port_select") == "A_BALANCED");
+    CHECK(attr("voltage0", true, "rf_port_select") == "A");
+    CHECK(attr("voltage0", false, "gain_control_mode") == "manual");
+    CHECK(attr("voltage1", false, "gain_control_mode") == "manual");
+    CHECK(attr("voltage0", false, "rf_bandwidth") == "18000000");
+
+    // 0 = automatic: as wide as the sample rate, also after the rate has changed
+    dev->setSampleRate(SOAPY_SDR_RX, 0, 5e6);
+    dev->setBandwidth(SOAPY_SDR_RX, 0, 0);
+    CHECK(dev->getBandwidth(SOAPY_SDR_RX, 0) == 5e6);
+    dev->setSampleRate(SOAPY_SDR_RX, 0, 3e6);
+    CHECK(dev->getBandwidth(SOAPY_SDR_RX, 0) == 3e6);
+    CHECK(dev->getBandwidth(SOAPY_SDR_TX, 0) == 18e6);
+    dev->setBandwidth(SOAPY_SDR_RX, 0, 2e6);
+    dev->setSampleRate(SOAPY_SDR_RX, 0, 4e6);
+    CHECK(dev->getBandwidth(SOAPY_SDR_RX, 0) == 2e6);
+    dev->setBandwidth(SOAPY_SDR_RX, 0, 100e6);
+    CHECK(dev->getBandwidth(SOAPY_SDR_RX, 0) == 56e6);
+    printf("radio defaults and bandwidth\n");
+}
+
 int main(int argc, char **argv)
 {
     // the tests provoke warnings and errors on purpose
@@ -1510,6 +1540,7 @@ int main(int argc, char **argv)
     (void)argv;
     test_sample_rate();
     test_capabilities();
+    test_radio_defaults();
     test_tx_iio();
     test_rx_iio();
     test_rx_udp();

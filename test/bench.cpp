@@ -35,7 +35,7 @@ static void bench_convert()
     printf("\n");
     for (size_t k = 0; k < 4; k++)
     {
-        const plutosdrStreamFormat format = plutosdrStreamFormat(k);
+        const HostFormat format = HostFormat(k);
         for (const bool tx : {true, false})
         {
             printf("%-4s%-18s", FORMATS[k], tx ? " -> wire (TX)" : " <- wire (RX)");

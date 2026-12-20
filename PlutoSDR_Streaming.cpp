@@ -12,8 +12,15 @@
 #define MAX_TOTAL_SIZE 24000000LL
 #define MAX_CNT 64
 
-static const uint8_t CS12_MAGIC[20] = {0xA1, 0x5C, 0x1E, 0xAB, 0xD2, 0xC5, 0xEF, 0x12, 0x37, 0x9A,
-                                       0x4D, 0x6B, 0xE1, 0xF0, 0x8A, 0x3C, 0x56, 0x7D, 0x91, 0x24};
+// the core returns its error codes straight to SoapySDR
+static_assert(IQNET_ERR_TIMEOUT == SOAPY_SDR_TIMEOUT &&
+                  IQNET_ERR_STREAM == SOAPY_SDR_STREAM_ERROR &&
+                  IQNET_ERR_OVERFLOW == SOAPY_SDR_OVERFLOW &&
+                  IQNET_ERR_UNDERFLOW == SOAPY_SDR_UNDERFLOW && IQNET_RX == SOAPY_SDR_RX &&
+                  IQNET_TX == SOAPY_SDR_TX && IQNET_LOG_ERROR == SOAPY_SDR_ERROR &&
+                  IQNET_LOG_WARNING == SOAPY_SDR_WARNING && IQNET_LOG_INFO == SOAPY_SDR_INFO &&
+                  IQNET_LOG_DEBUG == SOAPY_SDR_DEBUG,
+              "values of iqnet.h");
 
 static const char *wire_name(const WireFormat w)
 {
@@ -38,6 +45,21 @@ StreamChannels::StreamChannels(const std::vector<size_t> &channels)
         buffer[count] = size_t(std::find(list.begin(), list.end(), chan) - list.begin());
         count++;
     }
+}
+
+// activateStream() has only an error code to say why, the rest goes to the log
+template <typename F> static int start_udp(const char *what, const F &start)
+{
+    try
+    {
+        start();
+    }
+    catch (const Error &e)
+    {
+        SoapySDR_logf(SOAPY_SDR_ERROR, "iqnet %s: %s", what, e.what());
+        return SOAPY_SDR_STREAM_ERROR;
+    }
+    return 0;
 }
 
 std::vector<std::string> SoapyPlutoSDR::getStreamFormats(const int direction,
@@ -129,15 +151,15 @@ SoapySDR::Stream *SoapyPlutoSDR::setupStream(const int direction, const std::str
 {
 
     // check the format
-    plutosdrStreamFormat streamFormat;
+    HostFormat streamFormat;
     if (format == SOAPY_SDR_CF32)
-        streamFormat = PLUTO_SDR_CF32;
+        streamFormat = HOST_CF32;
     else if (format == SOAPY_SDR_CS16)
-        streamFormat = PLUTO_SDR_CS16;
+        streamFormat = HOST_CS16;
     else if (format == SOAPY_SDR_CS12)
-        streamFormat = PLUTO_SDR_CS12;
+        streamFormat = HOST_CS12;
     else if (format == SOAPY_SDR_CS8)
-        streamFormat = PLUTO_SDR_CS8;
+        streamFormat = HOST_CS8;
     else
         throw std::runtime_error(
             "setupStream invalid format '" + format +
@@ -177,14 +199,10 @@ SoapySDR::Stream *SoapyPlutoSDR::setupStream(const int direction, const std::str
 
     if (direction == SOAPY_SDR_RX)
     {
-        {
-            std::lock_guard<std::mutex> lock(rx_device_mutex);
-            iio_channel_attr_write_bool(iio_device_find_channel(dev, "altvoltage0", true),
-                                        "powerdown", false);  // Turn ON RX LO
-        }
+        radio->power_lo(DIR_RX, true);
 
-        std::shared_ptr<rx_streamer> stream =
-            std::make_shared<rx_streamer>(rx_dev, streamFormat, wire_format, channels, args, net);
+        std::shared_ptr<rx_streamer> stream = std::make_shared<rx_streamer>(
+            radio->port(DIR_RX), streamFormat, wire_format, channels, args, net);
 
         std::lock_guard<std::mutex> lock(stream_mutex);
         rx_stream = stream;
@@ -194,14 +212,10 @@ SoapySDR::Stream *SoapyPlutoSDR::setupStream(const int direction, const std::str
 
     else if (direction == SOAPY_SDR_TX)
     {
-        {
-            std::lock_guard<std::mutex> lock(tx_device_mutex);
-            iio_channel_attr_write_bool(iio_device_find_channel(dev, "altvoltage1", true),
-                                        "powerdown", false);  // Turn ON TX LO
-        }
+        radio->power_lo(DIR_TX, true);
 
-        std::shared_ptr<tx_streamer> stream =
-            std::make_shared<tx_streamer>(tx_dev, streamFormat, wire_format, channels, args, net);
+        std::shared_ptr<tx_streamer> stream = std::make_shared<tx_streamer>(
+            radio->port(DIR_TX), streamFormat, wire_format, channels, args, net);
 
         std::lock_guard<std::mutex> lock(stream_mutex);
         tx_stream = stream;
@@ -217,19 +231,13 @@ void SoapyPlutoSDR::closeStream(SoapySDR::Stream *handle)
     if (const std::shared_ptr<rx_streamer> rx = find_rx_stream(handle))
     {
         close_streams(SOAPY_SDR_RX);
-
-        std::lock_guard<std::mutex> lock(rx_device_mutex);
-        iio_channel_attr_write_bool(iio_device_find_channel(dev, "altvoltage0", true), "powerdown",
-                                    true);  // Turn OFF RX LO
+        radio->power_lo(DIR_RX, false);
     }
     else if (const std::shared_ptr<tx_streamer> tx = find_tx_stream(handle))
     {
         tx->stop();
         close_streams(SOAPY_SDR_TX);
-
-        std::lock_guard<std::mutex> lock(tx_device_mutex);
-        iio_channel_attr_write_bool(iio_device_find_channel(dev, "altvoltage1", true), "powerdown",
-                                    true);  // Turn OFF TX LO
+        radio->power_lo(DIR_TX, false);
     }
 }
 
@@ -249,14 +257,14 @@ int SoapyPlutoSDR::activateStream(SoapySDR::Stream *handle, const int flags,
         return SOAPY_SDR_NOT_SUPPORTED;
 
     // the factor must not change between here and the stream being active
-    std::lock_guard<std::mutex> lock(rate_mutex);
+    const Radio::RateLock lock = radio->lock_rates();
     if (const std::shared_ptr<rx_streamer> rx = find_rx_stream(handle))
     {
-        rx->set_decimation(pl_factor[SOAPY_SDR_RX]);
+        rx->set_decimation(radio->factor(DIR_RX));
         return rx->start(flags, timeNs, numElems);
     }
     if (const std::shared_ptr<tx_streamer> tx = find_tx_stream(handle))
-        return tx->start(pl_factor[SOAPY_SDR_TX]);
+        return tx->start(radio->factor(DIR_TX));
 
     return SOAPY_SDR_STREAM_ERROR;
 }
@@ -332,12 +340,12 @@ void rx_streamer::set_mtu_size(const size_t mtu_size)
     SoapySDR_logf(SOAPY_SDR_INFO, "Set MTU Size: %lu", (unsigned long)mtu_size);
 }
 
-rx_streamer::rx_streamer(const iio_device *_dev, const plutosdrStreamFormat _format,
+rx_streamer::rx_streamer(const iio_device *_dev, const HostFormat _format,
                          const WireFormat _wire_format, const std::vector<size_t> &channels,
                          const SoapySDR::Kwargs &args, const IqNetConfig &net)
     : dev(_dev), buffer_size(DEFAULT_RX_BUFFER_SIZE), buf(nullptr), format(_format),
       wire_format(_wire_format), chans(channels), nch(chans.count), chan_mask(chans.mask),
-      mtu_size(DEFAULT_RX_BUFFER_SIZE)
+      mtu_size(DEFAULT_RX_BUFFER_SIZE), cs12(chans.count)
 
 {
     if (dev == nullptr)
@@ -378,8 +386,8 @@ rx_streamer::rx_streamer(const iio_device *_dev, const plutosdrStreamFormat _for
     if (net.enabled)
     {
         // the board's iqnet service owns the IIO buffer: do not create one here
-        udp_open(net);
-        set_mtu_size(udp_mtu());
+        udp.reset(new UdpRx(net, format, wire_format, chan_mask));
+        set_mtu_size(udp->mtu());
     }
     else if (args.count("bufflen") != 0)
     {
@@ -421,93 +429,15 @@ void rx_streamer::close()
         return;
     closed = true;
     if (udp)
-        udp_close();
+        udp->close();
     for (iio_channel *chn : channel_list)
         iio_channel_disable(chn);
 }
 
-bool rx_streamer::is_sync_burst(const uint8_t *b) const
-{
-    // the sync burst replaces the same burst of every channel
-    for (size_t ch = 0; ch < nch; ch++)
-        for (size_t k = 0; k < sizeof(CS12_MAGIC); k += 4)
-            if (memcmp(b + k * nch + 4 * ch, CS12_MAGIC + k, 4) != 0)
-                return false;
-    return true;
-}
-
-void rx_streamer::decode_cs12(const uint8_t *d, const size_t len)
-{
-    const size_t burst = wire_unit_bytes(WIRE_CS12, nch);
-    const size_t counter_pos = sizeof(CS12_MAGIC) * nch;
-    size_t p = 0;
-    while (true)
-    {
-        if (!synced)
-        {
-            while (p + burst <= len && !is_sync_burst(d + p))
-                p++;
-            if (p + burst > len)
-            {
-                // a sync burst may straddle the refill boundary
-                carry.assign(d + p, d + len);
-                return;
-            }
-            for (size_t ch = 0; ch < nch; ch++)
-                last_counter[ch] = iqnet::get_le32(d + p + counter_pos + 4 * ch);
-            p += burst;
-            bursts_since_sync = 0;
-            synced = true;
-            continue;
-        }
-
-        const size_t available = (len - p) / burst;
-        if (available == 0)
-        {
-            carry.assign(d + p, d + len);
-            return;
-        }
-
-        const size_t data_bursts = CS12_BURSTS_PER_SYNC - 1 - bursts_since_sync;
-        if (data_bursts == 0)
-        {
-            const uint8_t *b = d + p;
-            if (!is_sync_burst(b))
-            {
-                // alignment lost (e.g. DMA overflow): rescan from here
-                synced = false;
-                overflow = true;
-                continue;
-            }
-            for (size_t ch = 0; ch < nch; ch++)
-            {
-                const uint32_t counter = iqnet::get_le32(b + counter_pos + 4 * ch);
-                if (counter != last_counter[ch] + 1)
-                    overflow = true;
-                last_counter[ch] = counter;
-            }
-            bursts_since_sync = 0;
-            p += burst;
-            continue;
-        }
-
-        const size_t n = std::min(available, data_bursts);
-        for (size_t ch = 0; ch < nch; ch++)
-        {
-            const size_t old = iq[ch].size();
-            iq[ch].resize(old + n * 2 * CS12_BURST_SAMPLES);
-            rx_unpack(WIRE_CS12, d + p, nch, ch, iq[ch].data() + old, n * CS12_BURST_SAMPLES);
-        }
-        bursts_since_sync += uint32_t(n);
-        p += n * burst;
-    }
-}
-
 int rx_streamer::recv_cs12(void *const *buffs, const size_t numElems)
 {
-    while (iq_pos * 2 >= iq[0].size())
+    while (cs12.available() == 0)
     {
-        clear_iq();
         if (!buf)
             return 0;
 
@@ -515,70 +445,36 @@ int rx_streamer::recv_cs12(void *const *buffs, const size_t numElems)
         if (ret < 0)
             return SOAPY_SDR_TIMEOUT;
 
-        const uint8_t *src = (const uint8_t *)iio_buffer_start(buf);
-        work.assign(carry.begin(), carry.end());
-        work.insert(work.end(), src, src + ret);
-        carry.clear();
-        decode_cs12(work.data(), work.size());
+        cs12.decode((const uint8_t *)iio_buffer_start(buf), size_t(ret));
     }
 
-    if (overflow)
-    {
-        overflow = false;
+    if (cs12.take_overflow())
         return SOAPY_SDR_OVERFLOW;  // decoded data stays queued for the next call
-    }
 
-    return int(output_iq(buffs, 0, numElems));
-}
-
-// copy up to numElems decoded CS12 IQ pairs from the iq queues to element `offset` of buffs
-size_t rx_streamer::output_iq(void *const *buffs, const size_t offset, const size_t numElems)
-{
-    const size_t n = std::min(numElems, iq[0].size() / 2 - iq_pos);
-    if (n == 0)
-        return 0;
-    for (size_t ch = 0; ch < nch; ch++)
-        rx_to_host(format, iq[ch].data() + iq_pos * 2,
-                   (uint8_t *)buffs[chans.buffer[ch]] + offset * host_elem_size(format), n);
-    iq_pos += n;
-    return n;
-}
-
-void rx_streamer::convert_direct(const uint8_t *src, void *const *buffs, const size_t offset,
-                                 const size_t items)
-{
     void *dst[MAX_CHANNELS] = {nullptr, nullptr};
+    caller_buffers(buffs, dst);
+    return int(cs12.take(format, dst, 0, numElems));
+}
+
+void rx_streamer::caller_buffers(void *const *buffs, void **dst) const
+{
     for (size_t ch = 0; ch < nch; ch++)
-        dst[ch] = (uint8_t *)buffs[chans.buffer[ch]] + offset * host_elem_size(format);
-    rx_convert(wire_format, format, src, nch, dst, items);
-}
-
-void rx_streamer::clear_iq()
-{
-    for (std::vector<int16_t> &v : iq)
-        v.clear();
-    iq_pos = 0;
-}
-
-void rx_streamer::reset_cs12()
-{
-    clear_iq();
-    carry.clear();
-    synced = false;
-    bursts_since_sync = 0;
-    overflow = false;
+        dst[ch] = buffs[chans.buffer[ch]];
 }
 
 int rx_streamer::recv(void *const *buffs, const size_t numElems, int &flags, long long &timeNs,
                       const long timeoutUs)
 {
-    std::lock_guard<std::mutex> lock(io_mutex);
+    if (udp)
+    {
+        void *dst[MAX_CHANNELS] = {nullptr, nullptr};
+        caller_buffers(buffs, dst);
+        return udp->recv(dst, numElems, 1, timeoutUs);
+    }
 
+    std::lock_guard<std::mutex> lock(io_mutex);
     if (closed)
         return SOAPY_SDR_STREAM_ERROR;
-
-    if (udp)
-        return udp_recv(buffs, numElems, timeoutUs);
 
     if (wire_format == WIRE_CS12)
         return recv_cs12(buffs, numElems);
@@ -598,7 +494,10 @@ int rx_streamer::recv(void *const *buffs, const size_t numElems, int &flags, lon
     }
 
     const size_t items = std::min(items_in_buffer, numElems);
-    convert_direct((const uint8_t *)iio_buffer_start(buf) + byte_offset, buffs, 0, items);
+    void *dst[MAX_CHANNELS] = {nullptr, nullptr};
+    caller_buffers(buffs, dst);
+    rx_convert(wire_format, format, (const uint8_t *)iio_buffer_start(buf) + byte_offset, nch, dst,
+               items);
     items_in_buffer -= items;
     byte_offset += items * item;
 
@@ -611,16 +510,12 @@ int rx_streamer::start(const int flags, const long long timeNs, const size_t num
     if (closed)
         return SOAPY_SDR_STREAM_ERROR;
 
+    if (udp)
+        return start_udp("RX", [&] { udp->start(decim); });
+
     // force proper stop before
     stop_locked();
-
     std::lock_guard<std::mutex> lock(io_mutex);
-    if (udp)
-    {
-        const int r = udp_start();
-        active = r == 0;
-        return r;
-    }
 
     // re-create buffer
     buf = iio_device_create_buffer(dev, buffer_size, false);
@@ -645,18 +540,15 @@ int rx_streamer::stop(const int flags, const long long timeNs)
 // control_mutex is held. recv() may be blocked in another thread: get it out first.
 void rx_streamer::stop_locked()
 {
-    interrupted = true;
     if (udp)
-        udp_interrupt();
+    {
+        udp->stop();
+        return;
+    }
     if (buf)
         iio_buffer_cancel(buf);
 
     std::lock_guard<std::mutex> lock(io_mutex);
-    if (udp)
-    {
-        udp_stop();
-        udp_resume();
-    }
     if (buf)
     {
         iio_buffer_destroy(buf);
@@ -665,8 +557,7 @@ void rx_streamer::stop_locked()
 
     items_in_buffer = 0;
     byte_offset = 0;
-    reset_cs12();
-    interrupted = false;
+    cs12.reset();
     active = false;
 }
 
@@ -699,11 +590,11 @@ void rx_streamer::set_buffer_size(const size_t _buffer_size, const size_t num_ke
 size_t rx_streamer::get_mtu_size()
 {
     if (udp)
-        return udp_mtu();
+        return udp->mtu();
     return this->mtu_size;
 }
 
-tx_streamer::tx_streamer(const iio_device *_dev, const plutosdrStreamFormat _format,
+tx_streamer::tx_streamer(const iio_device *_dev, const HostFormat _format,
                          const WireFormat wire_format, const std::vector<size_t> &channels,
                          const SoapySDR::Kwargs &args, const IqNetConfig &net)
     : dev(_dev), format(_format), chans(channels), nch(chans.count), buf(nullptr)
@@ -718,7 +609,7 @@ tx_streamer::tx_streamer(const iio_device *_dev, const plutosdrStreamFormat _for
     if (net.tx_enabled)
     {
         // the board's iqnet service owns the IIO buffer: do not create one here
-        udp.reset(new iqnet::UdpTx(net, format, wire_format, chans.mask));
+        udp.reset(new UdpTx(net, format, wire_format, chans.mask));
         SoapySDR_logf(SOAPY_SDR_INFO, "TX wire format: %s, channel mask %u",
                       wire_name(wire_format), chans.mask);
         return;
@@ -798,7 +689,7 @@ int tx_streamer::start(const unsigned interp)
     if (closed)
         return SOAPY_SDR_STREAM_ERROR;
     if (udp)
-        return udp->start(interp);
+        return start_udp("TX", [&] { udp->start(interp); });
     active = true;
     return 0;
 }

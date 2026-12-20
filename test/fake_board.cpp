@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MIT
 #include "fake_board.hpp"
-#include "iqnet_proto.h"
+#include "iqnet/iqnet_proto.h"
 
 #include <algorithm>
 #include <arpa/inet.h>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -13,8 +14,13 @@
 #include <sstream>
 #include <stdexcept>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
+
+#if defined(__linux__) && !defined(UDP_SEGMENT)
+#define UDP_SEGMENT 103
+#endif
 
 // ------------------------------------------------------------ reference wire encoding
 
@@ -93,6 +99,40 @@ std::vector<uint8_t> ref_sync_burst(const size_t nch, const uint32_t counter)
     return out;
 }
 
+std::vector<int16_t> ref_decode_tx(const RefWire wire, const size_t nch, const uint8_t *d,
+                                   const size_t len)
+{
+    std::vector<int16_t> out;
+    if (wire == REF_CS8)
+    {
+        for (size_t k = 0; k < len; k++)
+            out.push_back(int16_t(d[k] << 8));
+        return out;
+    }
+    if (wire == REF_CS16)
+    {
+        for (size_t k = 0; k + 1 < len; k += 2)
+            out.push_back(int16_t(d[k] | d[k + 1] << 8));
+        return out;
+    }
+    const size_t rails = 2 * nch;
+    for (size_t p = 0; p + 12 * rails <= len; p += 12 * rails)
+        for (size_t n = 0; n < 8; n++)
+            for (size_t r = 0; r < rails; r++)
+            {
+                // the bytes of a rail come in pairs, the bits most significant first
+                int v = 0;
+                for (size_t bit = 12 * n; bit < 12 * n + 12; bit++)
+                {
+                    const size_t byte = bit / 8;
+                    v = v << 1 |
+                        (d[p + (byte / 2 * rails + r) * 2 + byte % 2] >> (7 - bit % 8) & 1);
+                }
+                out.push_back(int16_t(v << 4));
+            }
+    return out;
+}
+
 // ------------------------------------------------------------ helpers
 
 static void le(uint8_t *p, uint64_t v, const int bytes)
@@ -119,9 +159,9 @@ static sockaddr_in loopback(const uint16_t port)
     return a;
 }
 
-static uint16_t bind_loopback(const int fd)
+static uint16_t bind_loopback(const int fd, const uint16_t port = 0)
 {
-    sockaddr_in a = loopback(0);
+    sockaddr_in a = loopback(port);
     socklen_t len = sizeof(a);
     if (bind(fd, (sockaddr *)&a, sizeof(a)) != 0 || getsockname(fd, (sockaddr *)&a, &len) != 0)
         throw std::runtime_error("fake board: bind");
@@ -148,7 +188,9 @@ static std::string option(const std::string &line, const std::string &key, const
 FakeBoard::FakeBoard(const BoardOptions &options) : opt(options)
 {
     listen_fd = socket(AF_INET, SOCK_STREAM, 0);
-    ctrl_port = bind_loopback(listen_fd);
+    const int one = 1;
+    setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    ctrl_port = bind_loopback(listen_fd, opt.port);
     if (listen(listen_fd, 4) != 0)
         throw std::runtime_error("fake board: listen");
     server = std::thread(&FakeBoard::serve, this);
@@ -246,8 +288,32 @@ void FakeBoard::serve()
         hang_up(0);
 }
 
+// Faults on demand; the board does not know this command.
+std::string FakeBoard::fake_command(const std::string &line)
+{
+    std::istringstream s(line);
+    std::string fake, what;
+    uint64_t n = 0;
+    s >> fake >> what >> n;
+    if (what == "GAP")
+        lose_rx(n);
+    else if (what == "SKIP")
+        skip_rx(n);
+    else if (what == "MUTE")
+        status_mute = n != 0;
+    else if (what == "HANGUP")
+        kick = true;
+    else
+        return "ERR GAP <datagrams>, SKIP <payloads>, MUTE <0|1> or HANGUP";
+    return "OK";
+}
+
 std::string FakeBoard::handle(const std::string &line, const int conn)
 {
+    if (opt.on_command)
+        opt.on_command(line);
+    if (line.compare(0, 5, "FAKE ") == 0)
+        return fake_command(line);
     {
         std::lock_guard<std::mutex> lock(mutex);
         log.push_back(line);
@@ -280,7 +346,13 @@ std::string FakeBoard::handle(const std::string &line, const int conn)
             opt.rx_stream(wire, mask);  // let it be made before the stream starts
         rx_owner = conn;
         rx_on = true;
-        rx_thread = std::thread(&FakeBoard::rx_run, this, uint16_t(udp_port), payload, wire, mask);
+        rx_lose = rx_skip = 0;
+        if (opt.rx_pattern != PATTERN_NONE)
+            rx_thread = std::thread(&FakeBoard::rx_run_pattern, this, uint16_t(udp_port), payload,
+                                    wire, mask, unsigned(std::stoul(option(line, "decim", "1"))));
+        else
+            rx_thread =
+                std::thread(&FakeBoard::rx_run, this, uint16_t(udp_port), payload, wire, mask);
         return "OK " + std::to_string(payload) + " 0";
     }
     if (cmd == "STOP")
@@ -301,11 +373,20 @@ std::string FakeBoard::handle(const std::string &line, const int conn)
         {
             std::lock_guard<std::mutex> lock(mutex);
             tx = TxResult();
-            tx.data.reserve(8 << 20);  // growing it would stall the player
+            if (opt.keep_data)
+                tx.data.reserve(8 << 20);  // growing it would stall the player
         }
         tx_running_state = tx_eob = false;
         tx_credit = tx_idle = 0;
         tx_desc.clear();
+        tx_fifo.clear();
+        tx_fifo_pos = 0;
+        tx_sample_bytes = (wire == REF_CS12  ? 3.0
+                           : wire == REF_CS8 ? 2.0
+                                             : 4.0) *
+                          (mask == 3 ? 2.0 : 1.0) / std::stod(option(line, "interp", "1"));
+        if (opt.tx_begin)
+            opt.tx_begin(wire, mask);
         tx_host_port = uint16_t(udp_port);
         tx_start_level =
             uint32_t(std::stoul(option(line, "start_level", std::to_string(opt.fifo_bytes / 2))));
@@ -324,7 +405,11 @@ std::string FakeBoard::handle(const std::string &line, const int conn)
     {
         const TxResult r = tx_result();
         return "TXSTATS datagrams=" + std::to_string(r.datagrams) +
-               " gaps=" + std::to_string(r.gaps) + " drops=" + std::to_string(r.drops);
+               " consumed=" + std::to_string(r.consumed) +
+               " received=" + std::to_string(r.received) +
+               " underflows=" + std::to_string(r.underflows) + " gaps=" + std::to_string(r.gaps) +
+               " late=" + std::to_string(r.late) + " drops=" + std::to_string(r.drops) +
+               " bad=" + std::to_string(r.bad);
     }
     return "ERR unknown command";
 }
@@ -393,7 +478,187 @@ void FakeBoard::rx_run(const uint16_t port, const size_t payload, const RefWire 
     close(fd);
 }
 
+namespace
+{
+
+// The byte stream of a pattern, made of units of 8 samples
+class PatternStream
+{
+public:
+    PatternStream(const RxPattern pattern, const RefWire wire, const size_t nch_)
+        : sync(wire == REF_CS12), nch(nch_)
+    {
+        std::vector<std::vector<RefIq>> s(nch);
+        for (int n = 0; n < PERIOD; n++)
+        {
+            RefIq v;
+            if (pattern == PATTERN_TONE)
+            {
+                const double full = wire == REF_CS8 ? 63.5 : 1023.5, w = 2 * M_PI * (n % 16) / 16;
+                v = {int(std::lround(full * std::cos(w))), int(std::lround(full * std::sin(w)))};
+            }
+            else
+            {
+                v.i = wire == REF_CS8 ? n % 256 - 128 : n - 2048;
+                v.q = ~v.i;
+            }
+            s[0].push_back(v);
+            if (nch == 2)
+                s[1].push_back({v.q, v.i});
+        }
+        table = ref_encode(wire, s);
+        unit = table.size() / UNITS;
+        next();
+    }
+    size_t unit_bytes() const
+    {
+        return unit;
+    }
+    void fill(uint8_t *dst, size_t len)
+    {
+        while (len != 0)
+        {
+            const size_t n = std::min(len, unit - used);
+            memcpy(dst, now + used, n);
+            dst += n;
+            len -= n;
+            used += n;
+            if (used == unit)
+                next();
+        }
+    }
+
+private:
+    static constexpr int PERIOD = 4096;
+    static constexpr size_t UNITS = PERIOD / 8;
+
+    void next()
+    {
+        used = 0;
+        if (sync && count % 32768 == 0)
+        {
+            burst = ref_sync_burst(nch, uint32_t(count / 32768));
+            now = burst.data();
+        }
+        else
+        {
+            now = &table[data_units++ % UNITS * unit];
+        }
+        count++;
+    }
+
+    const bool sync;
+    const size_t nch;
+    std::vector<uint8_t> table, burst;
+    size_t unit = 0, used = 0;
+    const uint8_t *now = nullptr;
+    uint64_t count = 0, data_units = 0;
+};
+
+// n datagrams of the same length that lie one behind the other
+void send_batch(const int fd, const sockaddr_in &to, uint8_t *data, const size_t stride,
+                const size_t n, const bool gso)
+{
+#ifdef __linux__
+    if (gso && n > 1)
+    {
+        iovec iov = {data, n * stride};
+        alignas(cmsghdr) char control[CMSG_SPACE(sizeof(uint16_t))] = {};
+        sockaddr_in name = to;
+        msghdr msg;
+        memset(&msg, 0, sizeof(msg));
+        msg.msg_name = &name;
+        msg.msg_namelen = sizeof(name);
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = control;
+        msg.msg_controllen = sizeof(control);
+        cmsghdr *const c = CMSG_FIRSTHDR(&msg);
+        c->cmsg_level = IPPROTO_UDP;
+        c->cmsg_type = UDP_SEGMENT;
+        c->cmsg_len = CMSG_LEN(sizeof(uint16_t));
+        const uint16_t segment = uint16_t(stride);
+        memcpy(CMSG_DATA(c), &segment, sizeof(segment));
+        if (sendmsg(fd, &msg, 0) >= 0)
+            return;
+    }
+#else
+    (void)gso;
+#endif
+    for (size_t k = 0; k < n; k++)
+        sendto(fd, data + k * stride, stride, 0, (const sockaddr *)&to, sizeof(to));
+}
+
+}  // namespace
+
+void FakeBoard::rx_run_pattern(const uint16_t port, const size_t payload, const RefWire wire,
+                               const unsigned mask, const unsigned decim)
+{
+    typedef std::chrono::steady_clock clk;
+    const int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    const sockaddr_in to = loopback(port);
+    const size_t stride = 16 + payload;
+    const size_t batch = std::min<size_t>(64, 65000 / stride);
+    std::vector<uint8_t> slab(batch * stride);
+    PatternStream stream(opt.rx_pattern, wire, mask == 3 ? 2 : 1);
+    const double sample_bytes = double(stream.unit_bytes()) / 8;
+    const uint64_t last = opt.rx_samples != 0
+                              ? uint64_t(double(opt.rx_samples) * sample_bytes) / payload
+                              : UINT64_MAX;
+    uint64_t number = 0, offset = 0;
+    uint32_t seq = 0;
+    double due = 0;  // bytes that should have left already
+    clk::time_point before = clk::now();
+    while (rx_on && number < last)
+    {
+        const clk::time_point now = clk::now();
+        due += std::chrono::duration<double>(now - before).count() * sample_bytes *
+               (opt.phy_rate ? opt.phy_rate() : 1e6) / decim;
+        before = now;
+
+        size_t n = 0, made = 0;
+        for (; made < batch && due >= double(payload) && number < last; made++, number++)
+        {
+            uint8_t *const d = &slab[n * stride];
+            stream.fill(d + 16, payload);
+            due -= double(payload);
+            const uint64_t at = offset;
+            offset += payload;
+            if (rx_skip != 0)
+            {
+                rx_skip--;
+                continue;
+            }
+            const uint32_t this_seq = seq++;
+            const uint64_t cycle = opt.rx_gap_every + opt.rx_gap_n;
+            if (rx_lose != 0)
+            {
+                rx_lose--;
+                continue;
+            }
+            if ((opt.rx_gap_every != 0 && number % cycle >= opt.rx_gap_every) ||
+                has(opt.rx_drop, size_t(number)))
+                continue;
+            le(d, 0x31514e49, 4);
+            le(d + 4, this_seq, 4);
+            le(d + 8, at, 8);
+            n++;
+        }
+        if (n != 0)
+            send_batch(fd, to, slab.data(), stride, n, opt.rx_gso);
+        // also after a full batch: what was missed is caught up with, but not in one burst
+        // that no socket buffer can hold
+        std::this_thread::sleep_for(std::chrono::microseconds(made == batch ? 50 : 200));
+    }
+    close(fd);
+}
+
 // ------------------------------------------------------------ TX
+
+double FakeBoard::tx_byte_rate() const
+{
+    return opt.phy_rate ? opt.phy_rate() * tx_sample_bytes : opt.tx_byte_rate;
+}
 
 TxResult FakeBoard::tx_result()
 {
@@ -405,7 +670,11 @@ void FakeBoard::stop_tx()
 {
     tx_on = false;
     if (tx_thread.joinable())
+    {
         tx_thread.join();
+        if (opt.tx_end)
+            opt.tx_end(tx_result());
+    }
     if (tx_fd >= 0)
         close(tx_fd);
     tx_fd = -1;
@@ -443,6 +712,11 @@ void FakeBoard::tx_accept(const uint8_t *d, const size_t len)
         tx.data.resize(size_t(offset), 0);
         tx.data.insert(tx.data.end(), d + 16, d + len);
     }
+    if (opt.tx_played)
+    {
+        tx_fifo.resize(tx_fifo.size() + size_t(offset - tx.received), 0);
+        tx_fifo.insert(tx_fifo.end(), d + 16, d + len);
+    }
     tx.received = offset + n;
     tx_desc.push_back(tx.received);
     tx.datagrams++;
@@ -469,14 +743,25 @@ void FakeBoard::tx_play(const double dt)
         if (!tx_running_state)
             return;
     }
-    tx_credit += dt * opt.tx_byte_rate;
-    const uint64_t want = opt.tx_byte_rate > 0 ? uint64_t(tx_credit) & ~7ull : fill;
+    const double byte_rate = tx_byte_rate();
+    tx_credit += dt * byte_rate;
+    const uint64_t want = byte_rate > 0 ? uint64_t(tx_credit) & ~7ull : fill;
     const uint64_t n = std::min(want, fill);
     tx.consumed += n;
+    if (opt.tx_played && n != 0)
+    {
+        opt.tx_played(&tx_fifo[tx_fifo_pos], size_t(n));
+        tx_fifo_pos += size_t(n);
+        if (tx_fifo_pos > (1 << 20) || tx_fifo_pos == tx_fifo.size())
+        {
+            tx_fifo.erase(tx_fifo.begin(), tx_fifo.begin() + long(tx_fifo_pos));
+            tx_fifo_pos = 0;
+        }
+    }
     while (!tx_desc.empty() && tx_desc.front() <= tx.consumed)
         tx_desc.pop_front();
     tx_credit -= double(n);
-    if (tx.consumed == tx.received && (opt.tx_byte_rate > 0 || tx_idle > 0.008))
+    if (tx.consumed == tx.received && (byte_rate > 0 || tx_idle > 0.008))
     {
         if (!(tx_eob && tx_eob_end == tx.received))
             tx.underflows++;

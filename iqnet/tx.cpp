@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// UDP TX transport (device arg tezuka_tx_transport=udp).
+// UDP TX.
 //
 // The host sends I/Q straight to the FPGA: the PL takes the datagrams off the Ethernet
 // receive path, buffers them in a FIFO and plays them on the DAC, see iqnet_proto.h.
@@ -7,7 +7,7 @@
 // stops it (TXSTOP, or by closing it), so RX and TX are independent.
 //
 // Flow control: the PL reports every 200 us how far it has played (consumed). The host keeps
-// the bytes in flight below the FIFO size, so the FIFO cannot overflow and writeStream()
+// the bytes in flight below the FIFO size, so the FIFO cannot overflow and send()
 // runs at the DAC rate. Nothing is retransmitted: the PL plays lost data as zeros. If the
 // last datagrams in the window are lost, consumed stops short of sent and the window never
 // opens again; after STALL without movement one datagram is sent regardless, which lets the
@@ -15,14 +15,13 @@
 //
 // Samples are collected per channel until they fill a datagram, converted to the resolution
 // of the wire format on the way. A datagram is only completed when there is credit for it,
-// so everything writeStream() reports as taken has left the host when it returns, except
+// so everything send() reports as taken has left the host when it returns, except
 // for less than one datagram.
 
-#include "PlutoSDR_IqNet.hpp"
+#include "tx.hpp"
 
-#include <SoapySDR/Constants.h>
-#include <SoapySDR/Errors.h>
-#include <SoapySDR/Logger.hpp>
+#include "iqnet_proto.h"
+
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
@@ -42,7 +41,8 @@
 
 static_assert(sizeof(iqnet_tx_hdr) == IQNET_TX_HDR_LEN, "iqnet_tx_hdr must be 16 bytes");
 static_assert(sizeof(iqnet_tx_status) == IQNET_STATUS_LEN, "iqnet_tx_status must be 64 bytes");
-static_assert(CS12_BURST * MAX_CHANNELS * 186 == IQNET_MAX_PAYLOAD_CS12_2CH, "CS12 payload limit");
+static_assert(iqnet::CS12_BURST * iqnet::MAX_CHANNELS * 186 == IQNET_MAX_PAYLOAD_CS12_2CH,
+              "CS12 payload limit");
 
 namespace iqnet
 {
@@ -68,14 +68,9 @@ int64_t offset_diff(const uint64_t a, const uint64_t b)
     return int64_t((a - b) << 16) >> 16;
 }
 
-unsigned mask_channels(const unsigned mask)
-{
-    return (mask & 1) + (mask >> 1 & 1);
-}
-
 }  // namespace
 
-UdpTx::UdpTx(const IqNetConfig &_cfg, const plutosdrStreamFormat _format, const WireFormat _wire,
+UdpTx::UdpTx(const NetConfig &_cfg, const HostFormat _format, const WireFormat _wire,
              const unsigned _chan_mask)
     : cfg(_cfg), format(_format), wire(_wire), chan_mask(_chan_mask),
       nch(mask_channels(_chan_mask))
@@ -95,34 +90,36 @@ size_t UdpTx::mtu() const
     return n * len / wire_unit_bytes(wire, nch) * wire_unit_samples(wire);
 }
 
-int UdpTx::start(const unsigned interp)
+void UdpTx::start(const unsigned interp)
 {
     stop(false);
 
     std::lock_guard<std::mutex> session(session_mutex);
     std::lock_guard<std::mutex> io(io_mutex);
     std::lock_guard<std::mutex> reader(reader_mutex);
-    const int r = start_session(interp);
-    if (r != 0)
+    try
+    {
+        start_session(interp);
+    }
+    catch (...)
+    {
         end_session();
-    return r;
+        throw;
+    }
 }
 
-int UdpTx::start_session(const unsigned interp)
+void UdpTx::start_session(const unsigned interp)
 {
     std::string err;
-    if (!ctrl.open(cfg.host, cfg.ctrl_port, err))
+    if (!ctrl.open(cfg, err))
     {
-        SoapySDR_logf(SOAPY_SDR_ERROR, "iqnet TX: %s (is iqnetd running on the board?)",
-                      err.c_str());
-        return SOAPY_SDR_STREAM_ERROR;
+        throw Error(IQNET_ERR_CONNECT, err + " (is iqnetd running on the board?)");
     }
 
     udp_fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (udp_fd < 0)
     {
-        SoapySDR_logf(SOAPY_SDR_ERROR, "iqnet TX: UDP socket: %s", strerror(errno));
-        return SOAPY_SDR_STREAM_ERROR;
+        throw Error(IQNET_ERR_STREAM, std::string("UDP socket: ") + strerror(errno));
     }
     set_cloexec(udp_fd);
     fcntl(udp_fd, F_SETFL, fcntl(udp_fd, F_GETFL) | O_NONBLOCK);
@@ -144,8 +141,7 @@ int UdpTx::start_session(const unsigned interp)
     if (bind(udp_fd, (const struct sockaddr *)&a, sizeof(a)) != 0 ||
         getsockname(udp_fd, (struct sockaddr *)&a, &len) != 0)
     {
-        SoapySDR_logf(SOAPY_SDR_ERROR, "iqnet TX: bind: %s", strerror(errno));
-        return SOAPY_SDR_STREAM_ERROR;
+        throw Error(IQNET_ERR_STREAM, std::string("bind: ") + strerror(errno));
     }
 
     std::string cmd = "TXSTART " + std::to_string(ntohs(a.sin_port)) + " " + wire_mode(wire);
@@ -164,42 +160,36 @@ int UdpTx::start_session(const unsigned interp)
     std::string reply;
     if (!ctrl.send_all(cmd + "\n") || !ctrl.read_line(CTRL_START_MS, reply))
     {
-        SoapySDR_logf(SOAPY_SDR_ERROR, "iqnet TX: no reply to TXSTART from %s",
-                      addr_str(ctrl.peer).c_str());
-        return SOAPY_SDR_STREAM_ERROR;
+        throw Error(IQNET_ERR_CONNECT, "no reply to TXSTART from " + addr_str(ctrl.peer));
     }
     unsigned long port = 0, fifo = 0, max_payload = 0;
     if (sscanf(reply.c_str(), "OK %lu %lu %lu", &port, &fifo, &max_payload) != 3 || port == 0 ||
         port > 65535 || max_payload < wire_unit_bytes(wire, nch) ||
         max_payload > IQNET_MAX_PAYLOAD)
     {
-        SoapySDR_logf(SOAPY_SDR_ERROR, "iqnet TX: TXSTART refused by %s: %s",
-                      addr_str(ctrl.peer).c_str(), reply.c_str());
-        return SOAPY_SDR_STREAM_ERROR;
+        throw Error(refusal_code(reply),
+                    "TXSTART refused by " + addr_str(ctrl.peer) + ": " + reply);
     }
 
     payload = stream_payload(cfg, wire, nch, max_payload);
     if (cfg.payload != 0 && payload != cfg.payload)
-        SoapySDR_logf(SOAPY_SDR_INFO, "iqnet: TX payload rounded down to %lu bytes for %s",
-                      (unsigned long)payload, wire_mode(wire));
+        logmsg(IQNET_LOG_INFO, "iqnet: TX payload rounded down to %lu bytes for %s",
+               (unsigned long)payload, wire_mode(wire));
     const uint64_t reserve = 2 * (payload + 64);
     if (fifo < reserve + payload)
     {
-        SoapySDR_logf(SOAPY_SDR_ERROR, "iqnet TX: the FIFO of the board is too small: %lu bytes",
-                      fifo);
-        return SOAPY_SDR_STREAM_ERROR;
+        throw Error(IQNET_ERR_BOARD,
+                    "the FIFO of the board is too small: " + std::to_string(fifo) + " bytes");
     }
     window = std::min<uint64_t>(fifo - reserve, MAX_IN_FLIGHT * payload);
     if (start_level > window)
     {
         // The player would wait for data that the flow control holds back, at low sample
         // rates for ever
-        SoapySDR_logf(SOAPY_SDR_ERROR,
-                      "iqnet TX: tezuka_tx_start_level=%lu is too high, at most %llu bytes are "
-                      "in flight with %lu B/datagram",
-                      (unsigned long)start_level, (unsigned long long)window,
-                      (unsigned long)payload);
-        return SOAPY_SDR_STREAM_ERROR;
+        throw Error(IQNET_ERR_INVALID, "the TX start level " + std::to_string(start_level) +
+                                           " is too high, at most " + std::to_string(window) +
+                                           " bytes are in flight with " + std::to_string(payload) +
+                                           " B/datagram");
     }
 
     memset(&a, 0, sizeof(a));
@@ -208,8 +198,7 @@ int UdpTx::start_session(const unsigned interp)
     a.sin_port = htons(uint16_t(port));
     if (connect(udp_fd, (const struct sockaddr *)&a, sizeof(a)) != 0)
     {
-        SoapySDR_logf(SOAPY_SDR_ERROR, "iqnet TX: connect: %s", strerror(errno));
-        return SOAPY_SDR_STREAM_ERROR;
+        throw Error(IQNET_ERR_STREAM, std::string("connect: ") + strerror(errno));
     }
 #ifdef __linux__
     int mtu = 0;
@@ -217,12 +206,10 @@ int UdpTx::start_session(const unsigned interp)
     const size_t packet = IP_UDP_HDR_LEN + IQNET_TX_HDR_LEN + payload;
     if (getsockopt(udp_fd, IPPROTO_IP, IP_MTU, &mtu, &len) == 0 && size_t(mtu) < packet)
     {
-        SoapySDR_logf(SOAPY_SDR_ERROR,
-                      "iqnet TX: tezuka_udp_payload=%lu needs MTU %lu on the interface to %s, "
-                      "it has %d",
-                      (unsigned long)payload, (unsigned long)packet, addr_str(ctrl.peer).c_str(),
-                      mtu);
-        return SOAPY_SDR_STREAM_ERROR;
+        throw Error(IQNET_ERR_INVALID, "a payload of " + std::to_string(payload) + " needs MTU " +
+                                           std::to_string(packet) + " on the interface to " +
+                                           addr_str(ctrl.peer) + ", it has " +
+                                           std::to_string(mtu));
     }
 #endif
 
@@ -245,14 +232,15 @@ int UdpTx::start_session(const unsigned interp)
     last_status = last_move = clk::now();
     underflows_seen = 0;
     underflows_pending = 0;
+    st = TxStats();
+    ended = false;
     started = true;
 
-    SoapySDR_logf(SOAPY_SDR_INFO,
-                  "iqnet: transmitting %s, channel mask %u, interpolation %u, to %s:%lu, "
-                  "%lu B/datagram, FIFO %lu B",
-                  wire_mode(wire), chan_mask, interp, addr_str(ctrl.peer).c_str(), port,
-                  (unsigned long)payload, fifo);
-    return 0;
+    logmsg(IQNET_LOG_INFO,
+           "iqnet: transmitting %s, channel mask %u, interpolation %u, to %s:%lu, "
+           "%lu B/datagram, FIFO %lu B",
+           wire_mode(wire), chan_mask, interp, addr_str(ctrl.peer).c_str(), port,
+           (unsigned long)payload, fifo);
 }
 
 void UdpTx::end_session()
@@ -262,21 +250,21 @@ void UdpTx::end_session()
         std::string line;
         if (ctrl.send_all("TXSTATS\n") && ctrl.read_line(CTRL_STATS_MS, line))
         {
-            SoapySDR_logf(SOAPY_SDR_INFO, "iqnet board: %s", line.c_str());
+            logmsg(IQNET_LOG_INFO, "iqnet board: %s", line.c_str());
             unsigned long long gaps = 0, late = 0, drops = 0, bad = 0;
             stats_value(line, "gaps", gaps);
             stats_value(line, "late", late);
             stats_value(line, "drops", drops);
             stats_value(line, "bad", bad);
             if ((gaps | late | drops | bad) != 0)
-                SoapySDR_logf(SOAPY_SDR_WARNING,
-                              "iqnet board: TX data was lost: gaps=%llu late=%llu drops=%llu "
-                              "bad=%llu",
-                              gaps, late, drops, bad);
+                logmsg(IQNET_LOG_WARNING,
+                       "iqnet board: TX data was lost: gaps=%llu late=%llu drops=%llu "
+                       "bad=%llu",
+                       gaps, late, drops, bad);
         }
         if (!ctrl.send_all("TXSTOP\n") || !ctrl.read_line(CTRL_STOP_MS, line) ||
             line.compare(0, 2, "OK") != 0)
-            SoapySDR_logf(SOAPY_SDR_WARNING, "iqnet: TXSTOP not confirmed (%s)", line.c_str());
+            logmsg(IQNET_LOG_WARNING, "iqnet: TXSTOP not confirmed (%s)", line.c_str());
     }
     ctrl.close();
     if (udp_fd >= 0)
@@ -284,11 +272,11 @@ void UdpTx::end_session()
     udp_fd = -1;
 
     if (started)
-        SoapySDR_logf(SOAPY_SDR_INFO,
-                      "iqnet host: TX datagrams=%lu bytes=%llu played=%llu forced=%llu "
-                      "refused=%llu",
-                      (unsigned long)seq, (unsigned long long)sent, (unsigned long long)consumed,
-                      (unsigned long long)forced, (unsigned long long)refused);
+        logmsg(IQNET_LOG_INFO,
+               "iqnet host: TX datagrams=%lu bytes=%llu played=%llu forced=%llu "
+               "refused=%llu",
+               (unsigned long)seq, (unsigned long long)sent, (unsigned long long)consumed,
+               (unsigned long long)forced, (unsigned long long)refused);
     started = false;
 }
 
@@ -337,7 +325,7 @@ void UdpTx::drain_burst()
         }
         if (clk::now() >= deadline)
         {
-            SoapySDR_logf(SOAPY_SDR_WARNING, "iqnet TX: the board did not play the whole burst");
+            logmsg(IQNET_LOG_WARNING, "iqnet TX: the board did not play the whole burst");
             return;
         }
         struct pollfd fds[2] = {{udp_fd, POLLIN, 0}, {ctrl.fd, POLLIN, 0}};
@@ -383,7 +371,12 @@ void UdpTx::poll_status()
             consumed = played;
             last_move = last_status;
         }
+        st.gaps = get_le32(b + 32);
+        st.late = get_le32(b + 36);
+        st.drops = get_le32(b + 40);
+        st.bad = get_le32(b + 44);
         const uint32_t underflows = get_le32(b + 28);
+        st.underflows = underflows;
         underflows_pending += underflows - underflows_seen;
         underflows_seen = underflows;
     }
@@ -394,10 +387,10 @@ void UdpTx::poll_status()
 void UdpTx::note_refused()
 {
     if (refused++ == 0)
-        SoapySDR_logf(SOAPY_SDR_WARNING,
-                      "iqnet TX: %s refuses the data: the PL does not take it off the network "
-                      "(is the link 1 Gbit/s?)",
-                      addr_str(ctrl.peer).c_str());
+        logmsg(IQNET_LOG_WARNING,
+               "iqnet TX: %s refuses the data: the PL does not take it off the network "
+               "(is the link 1 Gbit/s?)",
+               addr_str(ctrl.peer).c_str());
 }
 
 bool UdpTx::have_credit()
@@ -407,13 +400,13 @@ bool UdpTx::have_credit()
 }
 
 // Wait until one more datagram may be sent.
-// Returns 1 if it may, 0 on timeout, or a SOAPY_SDR_* error.
+// Returns 1 if it may, 0 on timeout, or a IQNET_ERR_* error.
 int UdpTx::wait_credit(const clk::time_point &deadline)
 {
     for (;;)
     {
         if (stopping || ctrl.fd < 0)
-            return SOAPY_SDR_STREAM_ERROR;
+            return IQNET_ERR_STREAM;
 
         poll_status();
         const clk::time_point now = clk::now();
@@ -444,23 +437,26 @@ int UdpTx::wait_credit(const clk::time_point &deadline)
         if (!silence_reported && now - heard > std::chrono::seconds(1))
         {
             silence_reported = true;
-            SoapySDR_logf(SOAPY_SDR_WARNING,
-                          "iqnet TX: no status datagrams from %s: is UDP from the board blocked "
-                          "by a firewall?",
-                          addr_str(ctrl.peer).c_str());
+            logmsg(IQNET_LOG_WARNING,
+                   "iqnet TX: no status datagrams from %s: is UDP from the board blocked "
+                   "by a firewall?",
+                   addr_str(ctrl.peer).c_str());
         }
-        if (now >= deadline)
-            return 0;
-
         struct pollfd fds[3] = {{udp_fd, POLLIN, 0}, {ctrl.fd, POLLIN, 0}, {wake.fd(), POLLIN, 0}};
         const int r = poll(fds, 3, ms_until(std::min(deadline, stall_end)));
         if (r < 0 && errno != EINTR)
         {
-            SoapySDR_logf(SOAPY_SDR_ERROR, "iqnet TX: poll: %s", strerror(errno));
-            return SOAPY_SDR_STREAM_ERROR;
+            logmsg(IQNET_LOG_ERROR, "iqnet TX: poll: %s", strerror(errno));
+            return IQNET_ERR_STREAM;
         }
         if (r > 0 && fds[1].revents != 0 && !ctrl.service())
-            return SOAPY_SDR_STREAM_ERROR;
+        {
+            ended = true;
+            return IQNET_ERR_STREAM;
+        }
+        // not before poll(): a caller that never waits has to hear of the end as well
+        if (now >= deadline)
+            return 0;
     }
 }
 
@@ -519,8 +515,7 @@ ssize_t UdpTx::transmit(const size_t first)
             return -1;
         // the kernel or the interface cannot segment; sendmmsg() reports real errors
         gso = false;
-        SoapySDR_logf(SOAPY_SDR_DEBUG, "iqnet TX: no UDP GSO (%s), using sendmmsg",
-                      strerror(errno));
+        logmsg(IQNET_LOG_DEBUG, "iqnet TX: no UDP GSO (%s), using sendmmsg", strerror(errno));
     }
 
     struct mmsghdr msgs[MAX_SEGMENTS];
@@ -539,7 +534,7 @@ ssize_t UdpTx::transmit(const size_t first)
 #endif
 }
 
-// Send the packed datagrams. Returns 0 or a SOAPY_SDR_* error.
+// Send the packed datagrams. Returns 0 or a IQNET_ERR_* error.
 int UdpTx::flush()
 {
     const clk::time_point deadline = clk::now() + std::chrono::seconds(1);
@@ -572,20 +567,21 @@ int UdpTx::flush()
             continue;
         }
         if (!stopping)
-            SoapySDR_logf(SOAPY_SDR_ERROR, "iqnet TX: send: %s%s", strerror(errno),
-                          errno == EMSGSIZE ? " (tezuka_udp_payload exceeds the MTU)" : "");
-        result = SOAPY_SDR_STREAM_ERROR;
+            logmsg(IQNET_LOG_ERROR, "iqnet TX: send: %s%s", strerror(errno),
+                   errno == EMSGSIZE ? " (the payload exceeds the MTU)" : "");
+        result = IQNET_ERR_STREAM;
         break;
     }
     queued = 0;
     return result;
 }
 
-int UdpTx::send(const void *const *buffs, const size_t num, const bool eob, const long timeoutUs)
+int UdpTx::send(const void *const *buffs, const size_t num, const bool eob,
+                const int64_t timeoutUs)
 {
     std::lock_guard<std::mutex> io(io_mutex);
     if (!started || stopping || ctrl.fd < 0)
-        return SOAPY_SDR_STREAM_ERROR;
+        return IQNET_ERR_STREAM;
 
     const clk::time_point deadline = deadline_in(timeoutUs);
     const size_t elem = host_elem_size(format);
@@ -608,7 +604,7 @@ int UdpTx::send(const void *const *buffs, const size_t num, const bool eob, cons
                 if (r == 0)
                     r = wait_credit(deadline);
                 if (r <= 0)
-                    return done != 0 ? int(done) : r == 0 ? SOAPY_SDR_TIMEOUT : r;
+                    return done != 0 ? int(done) : r == 0 ? IQNET_ERR_TIMEOUT : r;
             }
         }
 
@@ -642,7 +638,17 @@ int UdpTx::send(const void *const *buffs, const size_t num, const bool eob, cons
     return r != 0 ? r : int(done);
 }
 
-int UdpTx::wait_status(const long timeoutUs)
+TxStats UdpTx::stats()
+{
+    std::lock_guard<std::mutex> status(status_mutex);
+    TxStats s = st;
+    s.sent = sent;
+    s.consumed = consumed;
+    s.datagrams = payload != 0 ? s.sent / payload : 0;
+    return s;
+}
+
+int UdpTx::wait_status(const int64_t timeoutUs)
 {
     const clk::time_point deadline = deadline_in(timeoutUs);
     {
@@ -656,11 +662,11 @@ int UdpTx::wait_status(const long timeoutUs)
                 if (underflows_pending != 0)
                 {
                     underflows_pending--;
-                    return SOAPY_SDR_UNDERFLOW;
+                    return IQNET_ERR_UNDERFLOW;
                 }
             }
             if (clk::now() >= deadline)
-                return SOAPY_SDR_TIMEOUT;
+                return IQNET_ERR_TIMEOUT;
             if (!started || stopping)
                 break;
             struct pollfd fds[2] = {{udp_fd, POLLIN, 0}, {wake.fd(), POLLIN, 0}};
@@ -669,7 +675,7 @@ int UdpTx::wait_status(const long timeoutUs)
     }
     // nothing to wait for: keep a status thread from spinning, but let start() proceed
     std::this_thread::sleep_until(std::min(deadline, clk::now() + std::chrono::milliseconds(100)));
-    return SOAPY_SDR_TIMEOUT;
+    return IQNET_ERR_TIMEOUT;
 }
 
 }  // namespace iqnet
