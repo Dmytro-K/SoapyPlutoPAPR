@@ -40,6 +40,20 @@
 static_assert(sizeof(iqnet_hdr) == IQNET_HDR_LEN, "iqnet_hdr must be 16 bytes");
 static_assert(IQNET_BURST == iqnet::CS12_BURST, "payload granularity must be one CS12 burst");
 
+// Where to look when datagrams were lost: the counters of the system tell whether this computer
+// dropped them (then a larger socket buffer helps) or they never arrived.
+#if defined(__linux__)
+#define LOST_DATAGRAMS_HINT                                                                       \
+    " (if 'receive buffer errors' of 'netstat -su' grew, the socket buffer was full: raise "      \
+    "net.core.rmem_max)"
+#elif defined(_WIN32)
+#define LOST_DATAGRAMS_HINT                                                                       \
+    " (if 'Receive Errors' of 'netstat -s -p udp' grew, this computer dropped them; if not, "     \
+    "they did not arrive: the network adapter, a switch, or the host of a virtual machine)"
+#else
+#define LOST_DATAGRAMS_HINT ""
+#endif
+
 namespace iqnet
 {
 
@@ -683,9 +697,7 @@ void UdpRx::accept(const uint8_t *d, const size_t len)
                "or socket buffer, %llu bytes dropped on the board)%s",
                (unsigned long long)p.lost, (unsigned long long)u.next_offset,
                (unsigned long long)net_dgrams, (unsigned long long)board_bytes,
-               first && net_dgrams != 0
-                   ? " (a larger receive buffer may help, see net.core.rmem_max)"
-                   : "");
+               first && net_dgrams != 0 ? LOST_DATAGRAMS_HINT : "");
     }
     else if (offset < u.next_offset && u.next_offset - offset <= REORDER_WINDOW)
     {
