@@ -378,7 +378,11 @@ typedef struct iqnet_tx_stats
     uint32_t reserved;
 } iqnet_tx_stats;
 
-/** Counters since the last start; everything is 0 after a stop. */
+/**
+ * Counters since the last start. After iqnet_tx_stop() they stay, with running 0, until the next
+ * start: the final ones, including what the board reports at the stop. Before any start
+ * everything is 0.
+ */
 IQNET_API int IQNET_CALL iqnet_tx_get_stats(iqnet_device *device, iqnet_tx_stats *stats);
 
 /**

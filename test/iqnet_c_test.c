@@ -129,6 +129,15 @@ int main(void)
     CHECK(iqnet_tx_get_stats(dev, &tx_stats) == IQNET_OK && tx_stats.running &&
           tx_stats.wire == IQNET_WIRE_CS12 && tx_stats.sent >= 300000);
     CHECK(iqnet_tx_stop(dev, 0) == IQNET_OK);
+    /* the final counters stay until the next start */
+    memset(&tx_stats, 0, sizeof(tx_stats));
+    tx_stats.struct_size = sizeof(tx_stats);
+    CHECK(iqnet_tx_get_stats(dev, &tx_stats) == IQNET_OK && !tx_stats.running &&
+          tx_stats.wire == IQNET_WIRE_CS12 && tx_stats.sent >= 300000 &&
+          tx_stats.consumed >= 300000 && tx_stats.underflows == 0 && tx_stats.drops == 0);
+    CHECK(iqnet_tx_start(dev, &stream) == IQNET_OK);
+    CHECK(iqnet_tx_get_stats(dev, &tx_stats) == IQNET_OK && tx_stats.sent == 0);
+    CHECK(iqnet_tx_stop(dev, IQNET_TX_STOP_NOW) == IQNET_OK);
     iqnet_close(dev);
     iqnet_close(NULL);
     CHECK(messages > 0);

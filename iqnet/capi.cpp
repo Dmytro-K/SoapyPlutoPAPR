@@ -50,6 +50,7 @@ struct iqnet_device
     std::mutex stream_mutex;      // the pointers, never held during I/O
     std::shared_ptr<UdpRx> rx;
     std::shared_ptr<UdpTx> tx;
+    iqnet_tx_stats tx_last = {};  // of the stream stopped last, until the next start
 
     std::shared_ptr<UdpRx> get_rx()
     {
@@ -721,6 +722,7 @@ int iqnet_tx_start(iqnet_device *device, const iqnet_stream_config *config)
         });
         std::lock_guard<std::mutex> lock(device->stream_mutex);
         device->tx = tx;
+        device->tx_last = iqnet_tx_stats();
         return IQNET_OK;
     });
 }
@@ -757,6 +759,23 @@ int iqnet_tx_wait_event(iqnet_device *device, const int32_t timeout_ms)
     });
 }
 
+static iqnet_tx_stats tx_stats_of(UdpTx &tx)
+{
+    iqnet_tx_stats out = {};
+    const TxStats s = tx.stats();
+    out.running = tx.is_started() && !tx.is_ended();
+    out.wire = tx.wire_format();
+    out.datagrams = s.datagrams;
+    out.sent = s.sent;
+    out.consumed = s.consumed;
+    out.underflows = s.underflows;
+    out.gaps = s.gaps;
+    out.late = s.late;
+    out.drops = s.drops;
+    out.bad = s.bad;
+    return out;
+}
+
 int iqnet_tx_stop(iqnet_device *device, const uint32_t flags)
 {
     return guarded([&] {
@@ -767,8 +786,10 @@ int iqnet_tx_stop(iqnet_device *device, const uint32_t flags)
             return IQNET_OK;
         tx->stop((flags & IQNET_TX_STOP_NOW) == 0);
         {
+            const iqnet_tx_stats last = tx_stats_of(*tx);  // with the final report of the board
             std::lock_guard<std::mutex> lock(device->stream_mutex);
             device->tx.reset();
+            device->tx_last = last;
         }
         if (device->radio)
             device->radio->power_lo(DIR_TX, false);
@@ -782,18 +803,11 @@ int iqnet_tx_get_stats(iqnet_device *device, iqnet_tx_stats *stats)
         need(device != nullptr, "device");
         iqnet_tx_stats out = {};
         if (const std::shared_ptr<UdpTx> tx = device->get_tx())
+            out = tx_stats_of(*tx);
+        else
         {
-            const TxStats s = tx->stats();
-            out.running = tx->is_started() && !tx->is_ended();
-            out.wire = tx->wire_format();
-            out.datagrams = s.datagrams;
-            out.sent = s.sent;
-            out.consumed = s.consumed;
-            out.underflows = s.underflows;
-            out.gaps = s.gaps;
-            out.late = s.late;
-            out.drops = s.drops;
-            out.bad = s.bad;
+            std::lock_guard<std::mutex> lock(device->stream_mutex);
+            out = device->tx_last;
         }
         write_struct(stats, out, V1_TX_STATS);
         return IQNET_OK;

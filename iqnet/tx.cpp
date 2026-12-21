@@ -227,11 +227,21 @@ void UdpTx::end_session()
         if (answers)
         {
             logmsg(IQNET_LOG_INFO, "iqnet board: %s", line.c_str());
-            unsigned long long gaps = 0, late = 0, drops = 0, bad = 0;
+            unsigned long long gaps = 0, late = 0, drops = 0, bad = 0, underflows = 0;
             stats_value(line, "gaps", gaps);
             stats_value(line, "late", late);
             stats_value(line, "drops", drops);
             stats_value(line, "bad", bad);
+            stats_value(line, "underflows", underflows);
+            {
+                // the last status datagrams may not have come: these are the final counters
+                std::lock_guard<std::mutex> status(status_mutex);
+                st.gaps = std::max<uint64_t>(st.gaps, gaps);
+                st.late = std::max<uint64_t>(st.late, late);
+                st.drops = std::max<uint64_t>(st.drops, drops);
+                st.bad = std::max<uint64_t>(st.bad, bad);
+                st.underflows = std::max<uint64_t>(st.underflows, underflows);
+            }
             if ((gaps | late | drops | bad) != 0)
                 logmsg(IQNET_LOG_WARNING,
                        "iqnet board: TX data was lost: gaps=%llu late=%llu drops=%llu "
