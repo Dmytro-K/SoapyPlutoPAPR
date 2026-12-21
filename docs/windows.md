@@ -53,6 +53,11 @@ these two need (libxml2, libusb, ...). It does not depend on MSYS2 and can be co
 PC. Keep the files together. If you give the folder to others, add the licences of these libraries;
 they are in `/ucrt64/share/licenses`.
 
+`cmake --install build/ucrt --prefix <folder>` does the same in `<folder>/bin`: beside `iqnet.dll`
+it puts `libiio.dll`, `libad9361.dll` and the DLLs they need, found in the folder of the compiler
+and in `-DIQNET_RUNTIME_DIRS=...`. Into the folder they come from (`$MINGW_PREFIX`) nothing extra
+is copied. `-DIQNET_INSTALL_RUNTIME=OFF` installs `iqnet.dll` alone.
+
 The folder also has what a compiler needs: `iqnet.h`, `iqnet.lib` for Visual Studio and
 `libiqnet.dll.a` for MinGW.
 

@@ -37,6 +37,22 @@ if(MSVC)
 else()
     set(tool "${CMAKE_OBJDUMP}")
 endif()
+# cmake --install also puts libiio, libad9361 and the DLLs they need beside iqnet.dll
+option(IQNET_INSTALL_RUNTIME "Install libiio, libad9361 and the DLLs they need beside iqnet.dll"
+    ON)
+set(IQNET_RUNTIME_DIRS "" CACHE STRING
+    "Folders with DLLs for the install, searched before the folder of the compiler")
+if(IQNET_INSTALL_RUNTIME)
+    set(runtime_search ${IQNET_RUNTIME_DIRS} ${search})
+    list(TRANSFORM runtime_search REPLACE "\\\\" "/")
+    install(CODE "
+        set(IQNET_EXE \"$<TARGET_FILE:iqnet>\")
+        set(IQNET_SEARCH \"${runtime_search}\")
+        set(IQNET_OBJDUMP \"${tool}\")
+        set(IQNET_BINDIR \"${CMAKE_INSTALL_BINDIR}\")")
+    install(SCRIPT "${CMAKE_CURRENT_SOURCE_DIR}/install_runtime.cmake")
+endif()
+
 add_custom_target(iqnet_bundle
     COMMAND "${CMAKE_COMMAND}" "-DFILES=${bundle}" "-DSEARCH=${search}" "-DTOOL=${tool}"
         "-DOUT=${CMAKE_BINARY_DIR}/iqnet-windows"
