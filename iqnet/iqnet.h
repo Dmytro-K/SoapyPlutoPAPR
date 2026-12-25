@@ -169,7 +169,7 @@ typedef struct iqnet_caps
     uint32_t max_decim;  /* 1 = no decimation in the FPGA */
     uint32_t max_interp; /* 1 = no interpolation in the FPGA */
     uint32_t channels;   /* per direction, 1 or 2 */
-    uint32_t reserved;
+    uint32_t adlns;      /* 1: it can do IQNET_WIRE_AD8 and IQNET_WIRE_AD6 */
 } iqnet_caps;
 
 IQNET_API int IQNET_CALL iqnet_get_caps(iqnet_device *device, iqnet_caps *caps);
@@ -258,9 +258,14 @@ IQNET_API int IQNET_CALL iqnet_get_range(iqnet_device *device, int direction, in
 #define IQNET_WIRE_CS12 1
 #define IQNET_WIRE_CS8 2
 /* The first of CS16, CS12 and CS8 that fits 1 Gbit/s at the rate, channels and payload of the
- * start; CS8 and a warning if none does, CS16 without radio control. It stays until the stream is
- * stopped, also if the rate is changed. iqnet_rx_stats.wire tells which one it is. */
+ * start. If none does: AD6 if it fits and the board has it, otherwise CS8 and a warning. CS16
+ * without radio control. It stays until the stream is stopped, also if the rate is changed.
+ * iqnet_rx_stats.wire tells which one it is. */
 #define IQNET_WIRE_AUTO 3
+/* Compressed with ADLNS8-B32 (2.06 bytes, about 56 MSPS, less noise than CS8) and ADLNS6-B32
+ * (1.56 bytes, about 74 MSPS, more noise than CS8 with most signals). Only if iqnet_caps.adlns. */
+#define IQNET_WIRE_AD8 4
+#define IQNET_WIRE_AD6 5
 
 #define IQNET_CHANNEL_A 1u
 #define IQNET_CHANNEL_B 2u

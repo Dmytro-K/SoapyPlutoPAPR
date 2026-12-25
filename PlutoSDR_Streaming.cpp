@@ -24,7 +24,11 @@ static_assert(IQNET_ERR_TIMEOUT == SOAPY_SDR_TIMEOUT &&
 
 static const char *wire_name(const WireFormat w)
 {
-    return w == WIRE_CS8 ? "CS8" : w == WIRE_CS12 ? "CS12" : "CS16";
+    return w == WIRE_AD8    ? "AD8-B32"
+           : w == WIRE_AD6  ? "AD6-B32"
+           : w == WIRE_CS8  ? "CS8"
+           : w == WIRE_CS12 ? "CS12"
+                            : "CS16";
 }
 
 StreamChannels::StreamChannels(const std::vector<size_t> &channels)
@@ -199,6 +203,9 @@ SoapySDR::Stream *SoapyPlutoSDR::setupStream(const int direction, const std::str
             "tezuka_tx_transport=iio");
     if (udp && chans.mask != 1 && board_caps().channels < 2)
         throw std::runtime_error("the board firmware streams channel 0 only over UDP");
+    if (udp && wire_adlns(wire_format) && !board_caps().adlns)
+        throw std::runtime_error("the bitstream of the board has no " +
+                                 std::string(wire_name(wire_format)));
 
     if (direction == SOAPY_SDR_RX)
     {

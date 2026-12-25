@@ -55,10 +55,12 @@ size_t stream_payload(const NetConfig &cfg, const WireFormat wire, const size_t 
                       const size_t max);
 
 /**
- * The most precise wire format that fits 1 Gbit/s at `rate` samples per second and channel,
- * with 1 % to spare. Warns and returns CS8 if none does. An unknown rate (0) gives CS16.
+ * The first of CS16, CS12 and CS8 that fits 1 Gbit/s at `rate` samples per second and channel,
+ * with 1 % to spare. If none does: AD6 if it fits and the board has it, otherwise it warns and
+ * returns CS8. An unknown rate (0) gives CS16.
  */
-WireFormat choose_wire(const NetConfig &cfg, const double rate, const size_t nch);
+WireFormat choose_wire(const NetConfig &cfg, const double rate, const size_t nch,
+                       const bool adlns);
 
 /**
  * Value of `key` in a "STATS key=value key=value ..." line. Tolerant: unknown keys, tokens
@@ -105,6 +107,7 @@ struct Caps
     unsigned decim = 1;
     unsigned interp = 1;
     unsigned channels = 1;
+    bool adlns = false;  // AD8 and AD6
 };
 
 // false if the board cannot be asked now (unreachable, every connection slot in use), after

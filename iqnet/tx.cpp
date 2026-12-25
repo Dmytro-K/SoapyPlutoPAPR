@@ -80,7 +80,7 @@ size_t UdpTx::mtu() const
     // before TXSTART the limit of the board is not known yet; assume the protocol's
     const size_t len = payload != 0 ? payload : stream_payload(cfg, wire, nch, IQNET_MAX_PAYLOAD);
     const size_t n = std::min(MAX_SEGMENTS, MAX_SEND_BYTES / (IQNET_TX_HDR_LEN + len));
-    return n * len / wire_unit_bytes(wire, nch) * wire_unit_samples(wire);
+    return n * len / wire_unit_bytes(wire, nch) * wire_unit_samples(wire, nch);
 }
 
 void UdpTx::start(const unsigned interp)
@@ -175,7 +175,7 @@ void UdpTx::start_session(const unsigned interp)
                                            std::to_string(mtu));
     }
 
-    samples = payload / wire_unit_bytes(wire, nch) * wire_unit_samples(wire);
+    samples = payload / wire_unit_bytes(wire, nch) * wire_unit_samples(wire, nch);
     for (size_t ch = 0; ch < nch; ch++)
         work[ch].assign(2 * samples, 0);
     batch = std::min(MAX_SEGMENTS, MAX_SEND_BYTES / (IQNET_TX_HDR_LEN + payload));

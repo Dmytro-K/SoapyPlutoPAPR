@@ -119,14 +119,15 @@ public:
         wire = wire_;
         nch = mask == 3 ? 2 : 1;
         rest.clear();
+        std::fill(previous, previous + 4, 0);
         out.open(name, std::ios::binary | std::ios::trunc);
     }
     void played(const uint8_t *d, const size_t len)
     {
         rest.insert(rest.end(), d, d + len);
-        const size_t unit = nch * (wire == REF_CS12 ? 24 : wire == REF_CS8 ? 2 : 4);
+        const size_t unit = ref_unit_bytes(wire, nch);
         const size_t whole = rest.size() / unit * unit;
-        const std::vector<int16_t> x = ref_decode_tx(wire, nch, rest.data(), whole);
+        const std::vector<int16_t> x = ref_decode_tx(wire, nch, rest.data(), whole, previous);
         out.write(reinterpret_cast<const char *>(x.data()),
                   std::streamsize(x.size() * sizeof(x[0])));
         rest.erase(rest.begin(), rest.begin() + ptrdiff_t(whole));
@@ -142,6 +143,7 @@ private:
     RefWire wire = REF_CS16;
     size_t nch = 1;
     std::vector<uint8_t> rest;
+    int previous[4] = {0, 0, 0, 0};  // the state of the decoder
 };
 
 double number(const std::string &text)

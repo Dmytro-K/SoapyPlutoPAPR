@@ -42,8 +42,9 @@ static void keep(const void *data)
 
 static const char *const FORMATS[] = {SOAPY_SDR_CF32, SOAPY_SDR_CS16, SOAPY_SDR_CS12,
                                       SOAPY_SDR_CS8};
-static const WireFormat WIRES[] = {WIRE_CS16, WIRE_CS12, WIRE_CS8};
-static const char *const WIRE_NAMES[] = {"CS16", "CS12", "CS8"};
+static const WireFormat WIRES[] = {WIRE_CS16, WIRE_CS12, WIRE_CS8, WIRE_AD8, WIRE_AD6};
+static const char *const WIRE_NAMES[] = {"CS16", "CS12", "CS8", "AD8-B32", "AD6-B32"};
+static constexpr size_t WIRES_N = sizeof(WIRES) / sizeof(WIRES[0]);
 
 static void bench_convert()
 {
@@ -79,7 +80,11 @@ static void bench_convert()
                     }
                     else
                     {
-                        rx_unpack(w, wire.data(), 1, 0, a.data(), block);
+                        int16_t *rails[2] = {a.data(), b.data()};
+                        if (wire_adlns(w))
+                            rx_unpack_adlns(w, wire.data(), 1, rails, block);
+                        else
+                            rx_unpack(w, wire.data(), 1, 0, a.data(), block);
                         rx_to_host(format, a.data(), host.data(), block);
                     }
                     keep(tx ? wire.data() : host.data());
@@ -94,10 +99,10 @@ static void bench_convert()
 static void bench_transmit()
 {
     printf("\nwriteStream() to a board on the loopback interface, MSPS per channel\n"
-           "%-30s%12s%12s\n",
+           "%-33s%12s%12s\n",
            "", "wall clock", "thread CPU");
     for (const size_t payload : {size_t(1440), size_t(8928)})
-        for (size_t w = 1; w < 3; w++)
+        for (size_t w = 1; w < WIRES_N; w++)
             for (size_t k = 0; k < 2; k++)
                 for (const size_t nch : {size_t(1), size_t(2)})
                 {
@@ -129,7 +134,7 @@ static void bench_transmit()
                         }
                         done += size_t(r);
                     }
-                    printf("%s -> %-4s x%zu, %4zu B       %12.0f%12.0f\n", FORMATS[k],
+                    printf("%s -> %-7s x%zu, %4zu B       %12.0f%12.0f\n", FORMATS[k],
                            WIRE_NAMES[w], nch, payload, double(done) / (wall_time() - wall) / 1e6,
                            double(done) / (cpu_time() - cpu) / 1e6);
                     dev.deactivateStream(s);

@@ -66,7 +66,7 @@ int main(void)
     CHECK(iqnet_open(&config, &dev) == IQNET_OK);
     caps.struct_size = sizeof(caps);
     CHECK(iqnet_get_caps(dev, &caps) == IQNET_OK && caps.radio && caps.rx && caps.tx &&
-          caps.max_decim == 8 && caps.channels == 2);
+          caps.max_decim == 8 && caps.channels == 2 && caps.adlns);
 
     /* opening has changed nothing: this is what the fake AD9361 begins with */
     CHECK(iqnet_get_agc(dev, 0, &mode) == IQNET_OK && mode == IQNET_AGC_SLOW);

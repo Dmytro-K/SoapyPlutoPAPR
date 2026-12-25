@@ -19,7 +19,8 @@ using namespace iqnet;
 static_assert(IQNET_FORMAT_CF32 == HOST_CF32 && IQNET_FORMAT_CS16 == HOST_CS16 &&
                   IQNET_FORMAT_CS12 == HOST_CS12 && IQNET_FORMAT_CS8 == HOST_CS8 &&
                   IQNET_WIRE_CS16 == WIRE_CS16 && IQNET_WIRE_CS12 == WIRE_CS12 &&
-                  IQNET_WIRE_CS8 == WIRE_CS8,
+                  IQNET_WIRE_CS8 == WIRE_CS8 && IQNET_WIRE_AD8 == WIRE_AD8 &&
+                  IQNET_WIRE_AD6 == WIRE_AD6,
               "values of iqnet.h");
 
 // Sizes of version 1. They never change, also when a struct grows: a smaller struct_size is an
@@ -400,6 +401,7 @@ int iqnet_get_caps(iqnet_device *device, iqnet_caps *caps)
         out.max_decim = device->caps.decim;
         out.max_interp = device->caps.interp;
         out.channels = device->caps.channels;
+        out.adlns = device->caps.adlns;
         write_struct(caps, out, V1_CAPS);
         return IQNET_OK;
     });
@@ -598,11 +600,13 @@ static iqnet_stream_config stream_config(const iqnet_device &device,
     if (c.channels == 0)
         c.channels = IQNET_CHANNEL_A;
     need(c.format <= IQNET_FORMAT_CS8, "format");
-    need(c.wire <= IQNET_WIRE_AUTO, "wire format");
+    need(c.wire <= IQNET_WIRE_AD6, "wire format");
     need(c.channels <= IQNET_CHANNEL_AB, "channels");
     need((c.flags & ~IQNET_STREAM_CS16_FULL) == 0, "flags");
     if (c.channels != IQNET_CHANNEL_A && device.caps.channels < 2)
         throw Error(IQNET_ERR_NOT_SUPPORTED, "the board streams channel A only");
+    if ((c.wire == IQNET_WIRE_AD8 || c.wire == IQNET_WIRE_AD6) && !device.caps.adlns)
+        throw Error(IQNET_ERR_NOT_SUPPORTED, "the bitstream of the board has no ADLNS codec");
     return c;
 }
 
@@ -613,7 +617,7 @@ static WireFormat wire_format(const iqnet_device &device, const iqnet_stream_con
     if (c.wire != IQNET_WIRE_AUTO)
         return WireFormat(c.wire);
     return choose_wire(device.net, device.radio ? device.radio->rate(dir) : 0.0,
-                       mask_channels(c.channels));
+                       mask_channels(c.channels), device.caps.adlns);
 }
 
 int iqnet_rx_start(iqnet_device *device, const iqnet_stream_config *config)

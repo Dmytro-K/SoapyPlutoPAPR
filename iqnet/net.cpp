@@ -62,35 +62,51 @@ int refusal_code(const std::string &reply)
 
 const char *wire_mode(const WireFormat w)
 {
-    return w == WIRE_CS12 ? "cs12" : w == WIRE_CS8 ? "cs8" : "cs16";
+    switch (w)
+    {
+        case WIRE_CS16:
+            break;
+        case WIRE_CS12:
+            return "cs12";
+        case WIRE_CS8:
+            return "cs8";
+        case WIRE_AD8:
+            return "ad8-b32";
+        case WIRE_AD6:
+            return "ad6-b32";
+    }
+    return "cs16";
 }
 
 size_t stream_payload(const NetConfig &cfg, const WireFormat wire, const size_t nch,
                       const size_t max)
 {
-    // the protocol wants a multiple of 24 in every mode; only two-channel CS12 needs more
-    const size_t unit = wire == WIRE_CS12 ? nch * CS12_BURST : size_t(IQNET_BURST);
+    // the protocol wants a multiple of 24 in every mode; two-channel CS12 and ADLNS need more
+    const size_t unit =
+        wire == WIRE_CS12 || wire_adlns(wire) ? wire_unit_bytes(wire, nch) : size_t(IQNET_BURST);
     const size_t want = cfg.payload != 0 ? cfg.payload : size_t(IQNET_DEFAULT_PAYLOAD);
     return std::max(std::min(want, max) / unit * unit, unit);
 }
 
-WireFormat choose_wire(const NetConfig &cfg, const double rate, const size_t nch)
+WireFormat choose_wire(const NetConfig &cfg, const double rate, const size_t nch, const bool adlns)
 {
     // preamble, Ethernet header, FCS and gap; IP and UDP; the header of the datagram
     constexpr double OVERHEAD = 38 + 28 + IQNET_HDR_LEN;
     constexpr double LINK = 0.99 * 1e9 / 8;  // bytes per second
-    for (const WireFormat wire : {WIRE_CS16, WIRE_CS12, WIRE_CS8})
+    for (const WireFormat wire : {WIRE_CS16, WIRE_CS12, WIRE_CS8, WIRE_AD6})
     {
+        if (wire_adlns(wire) && !adlns)
+            continue;
         const double payload = double(stream_payload(cfg, wire, nch, IQNET_MAX_PAYLOAD));
         const double bytes =
-            rate * double(wire_unit_bytes(wire, nch)) / double(wire_unit_samples(wire));
+            rate * double(wire_unit_bytes(wire, nch)) / double(wire_unit_samples(wire, nch));
         if (bytes * (payload + OVERHEAD) / payload <= LINK)
             return wire;
     }
     logmsg(IQNET_LOG_WARNING,
-           "iqnet: %g MSPS with %u channel(s) do not fit into 1 Gbit/s even as CS8: data may "
+           "iqnet: %g MSPS with %u channel(s) do not fit into 1 Gbit/s even as %s: data may "
            "be lost",
-           rate / 1e6, unsigned(nch));
+           rate / 1e6, unsigned(nch), adlns ? "AD6" : "CS8");
     return WIRE_CS8;
 }
 
@@ -393,6 +409,7 @@ bool query_caps(const NetConfig &cfg, Caps &caps, std::string &err)
         caps.interp = unsigned(v);
     if (stats_value(line, "channels", v) && v != 0)
         caps.channels = unsigned(v);
+    caps.adlns = stats_value(line, "adlns", v) && v != 0;
     return true;
 }
 

@@ -53,13 +53,13 @@ it's recommended that you adjust the `xo_correction` value with the observed PPM
 
 | Argument | Values | Meaning |
 |---|---|---|
-| `tezuka_format` | `CS16` (default), `CS12`, `CS8` | format of the samples on the wire: RX on both transports, TX over UDP (TX over IIO is always CS16) |
+| `tezuka_format` | `CS16` (default), `CS12`, `CS8`, `AD8`, `AD6` | format of the samples on the wire: RX on both transports, TX over UDP (TX over IIO is always CS16). `AD8` and `AD6` (also `AD8-B32`, `AD6-B32`) are compressed with ADLNS in the FPGA; they need `tezuka_transport=udp`, `tezuka_udp_path=pl` and a bitstream with the codec |
 | `tezuka_transport` | `iio` (default), `udp` | RX data path: libiio buffer, or UDP from the board's iqnet service |
 | `tezuka_tx_transport` | `iio`, `udp` | TX data path: libiio buffer, or UDP straight into the FPGA. Default: `udp` with `tezuka_transport=udp,tezuka_udp_path=pl`, otherwise `iio` |
 | `tezuka_udp_path` | `kernel` (default), `pl` | RX sender on the board: `iqnet.ko` (IIO DMA blocks over the Linux network stack), or the streamer in the bitstream |
 | `decimation` | `1` (default), `2`, `4`, `8` | RX decimation in the FPGA, needs `tezuka_udp_path=pl` |
 | `interpolation` | `1` (default), `2`, `4`, `8` | TX interpolation in the FPGA, needs the UDP TX transport |
-| `tezuka_udp_payload` | bytes, default 1440 | IQ bytes per datagram in both directions, a multiple of 24: up to 1440 with `tezuka_udp_path=kernel`, otherwise up to 8952. Two-channel CS12 needs a multiple of 48, other values are rounded down |
+| `tezuka_udp_payload` | bytes, default 1440 | IQ bytes per datagram in both directions, a multiple of 24: up to 1440 with `tezuka_udp_path=kernel`, otherwise up to 8952. Two-channel CS12 needs a multiple of 48, AD8 of 264 (default 1320), AD6 of 600 (default 1200); other values are rounded down |
 | `tezuka_tx_start_level` | bytes, default half of the FIFO (128 KiB) | TX data the board collects before it starts to play; less means less latency and less protection from underflows. A value above the data the host keeps in flight (256 KiB less two datagrams, at most 1000 datagrams) is refused |
 | `tezuka_udp_port` | default `30432` | local UDP port the board sends RX data to |
 | `tezuka_udp_host` | IPv4 / hostname | board address; default: host of `uri=ip:...`, `hostname=`, or the address libiio resolved |
@@ -113,6 +113,10 @@ frame sizes, MSPS per channel:
 | `CS16` | 29.5 | 30.9 | 14.7 | 15.4 |
 | `CS12` | 39.4 | 41.2 | 19.7 | 20.6 |
 | `CS8` | 59.1 | 61.9 | 29.5 | 30.9 |
+| `AD8` | 57.1 | 60.0 | 28.5 | 30.0 |
+| `AD6` | 74.9 | 79.2 | 37.4 | 39.6 |
+
+One channel ends at 61.44 MSPS, the limit of the AD9361.
 
 `tezuka_udp_payload` above 1440 makes jumbo frames (8952 B payload = 9000 B IP packet): the host
 interface needs MTU 9000 (`sudo ip link set dev <iface> mtu 9000`), and so does every switch

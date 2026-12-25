@@ -4,11 +4,23 @@
 
 #include "convert.hpp"
 
+#include "adlns.hpp"
+#include "iqnet_proto.h"
+
 #include <algorithm>
 #include <cstring>
 
 namespace iqnet
 {
+
+static unsigned adlns_bits(const WireFormat wire)
+{
+    return wire == WIRE_AD8 ? 8 : 6;
+}
+
+static_assert(IQNET_AD8_GROUP % (4 * adlns_block_bytes(8)) == 0 &&
+                  IQNET_AD6_GROUP % (4 * adlns_block_bytes(6)) == 0,
+              "a group holds whole blocks of two channels");
 
 size_t host_elem_size(const HostFormat format)
 {
@@ -29,11 +41,16 @@ size_t host_elem_size(const HostFormat format)
 
 size_t wire_unit_bytes(const WireFormat wire, const size_t nch)
 {
+    if (wire_adlns(wire))
+        return wire == WIRE_AD8 ? IQNET_AD8_GROUP : IQNET_AD6_GROUP;
     return nch * (wire == WIRE_CS12 ? CS12_BURST : wire == WIRE_CS8 ? 2 : 4);
 }
 
-size_t wire_unit_samples(const WireFormat wire)
+size_t wire_unit_samples(const WireFormat wire, const size_t nch)
 {
+    if (wire_adlns(wire))
+        return wire_unit_bytes(wire, nch) / (2 * nch * adlns_block_bytes(adlns_bits(wire))) *
+               ADLNS_SAMPLES;
     return wire == WIRE_CS12 ? CS12_BURST_SAMPLES : 1;
 }
 
@@ -116,7 +133,16 @@ void rx_unpack(const WireFormat wire, const uint8_t *src, const size_t nch, cons
             }
             break;
         }
+        case WIRE_AD8:
+        case WIRE_AD6:
+            break;
     }
+}
+
+void rx_unpack_adlns(const WireFormat wire, const uint8_t *src, const size_t nch,
+                     int16_t *const *iq, const size_t n)
+{
+    adlns_decode(adlns_bits(wire), src, nch, iq, n);
 }
 
 void rx_to_host(const HostFormat format, const int16_t *iq, void *dst, const size_t n)
@@ -197,7 +223,7 @@ void tx_from_host(const WireFormat wire, const HostFormat format, const void *sr
     switch (format)
     {
         case HOST_CF32: {
-            const float max = wire == WIRE_CS16 ? 32767.0f : wire == WIRE_CS12 ? 2047.0f : 127.0f;
+            const float max = wire == WIRE_CS12 ? 2047.0f : wire == WIRE_CS8 ? 127.0f : 32767.0f;
             const float *s = (const float *)src;
             for (size_t k = 0; k < 2 * n; k++)
             {
@@ -212,14 +238,14 @@ void tx_from_host(const WireFormat wire, const HostFormat format, const void *sr
         case HOST_CS16:
         case HOST_CS16_FULL: {
             const int16_t *s = (const int16_t *)src;
-            if (wire == WIRE_CS16)
-                memcpy(iq, s, n * 4);
-            else if (wire == WIRE_CS12)
+            if (wire == WIRE_CS12)
                 for (size_t k = 0; k < 2 * n; k++)
                     iq[k] = round_shift(s[k], 4, 32767 - 8);
-            else
+            else if (wire == WIRE_CS8)
                 for (size_t k = 0; k < 2 * n; k++)
                     iq[k] = round_shift(s[k], 8, 32767 - 128);
+            else
+                memcpy(iq, s, n * 4);
             break;
         }
         case HOST_CS12: {
@@ -240,7 +266,7 @@ void tx_from_host(const WireFormat wire, const HostFormat format, const void *sr
         }
         case HOST_CS8: {
             const int8_t *s = (const int8_t *)src;
-            const int gain = wire == WIRE_CS16 ? 256 : wire == WIRE_CS12 ? 16 : 1;
+            const int gain = wire == WIRE_CS12 ? 16 : wire == WIRE_CS8 ? 1 : 256;
             for (size_t k = 0; k < 2 * n; k++)
                 iq[k] = int16_t(s[k] * gain);
             break;
@@ -299,6 +325,10 @@ void tx_pack(const WireFormat wire, const int16_t *const *iq, const size_t nch, 
             }
             break;
         }
+        case WIRE_AD8:
+        case WIRE_AD6:
+            adlns_encode(adlns_bits(wire), iq, nch, dst, n);
+            break;
     }
 }
 

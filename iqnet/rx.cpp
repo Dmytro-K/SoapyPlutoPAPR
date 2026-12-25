@@ -2,7 +2,8 @@
 // UDP RX.
 //
 // The board's iqnet service streams the raw IIO DMA bytes (CS12/CS8/CS16 exactly
-// as the PL wrote them) as UDP datagrams to this host, see iqnet_proto.h:
+// as the PL wrote them, or with path=pl what its ADLNS encoder makes of them) as UDP datagrams to
+// this host, see iqnet_proto.h:
 //   [struct iqnet_hdr: magic, seq, u64 stream offset][payload, multiple of 24 bytes]
 // A TCP connection to IQNET_CTRL_PORT starts the stream (START), stops it (STOP,
 // or by closing it) and reports board statistics (STATS). With path=pl the
@@ -231,6 +232,10 @@ struct UdpRx::Net final : UdpSocket::Handler
     size_t pkt_idx = 0;
     size_t pkt_pos = 0;  // bytes of pkts[pkt_idx] already delivered (CS16/CS8)
 
+    // ADLNS: the last datagram, which can only be decoded as a whole
+    std::vector<int16_t> plain[MAX_CHANNELS];
+    size_t plain_n = 0, plain_pos = 0;  // samples in it and those already delivered
+
     // stream position: offset/seq expected in the next datagram
     uint64_t next_offset = 0;
     uint32_t next_seq = 0;
@@ -347,7 +352,7 @@ struct UdpRx::Net final : UdpSocket::Handler
         fresh.clear();
         batch.clear();
         pkts.clear();
-        head = queued = oldest = wpos = pkt_idx = pkt_pos = 0;
+        head = queued = oldest = wpos = pkt_idx = pkt_pos = plain_n = plain_pos = 0;
         quiet = 0;
         in_use = want_space = ended = paused = hung_up = heard = false;
     }
@@ -397,7 +402,7 @@ size_t UdpRx::mtu() const
 {
     // the payload of the START reply once streaming, the requested one before
     const size_t len = payload_len != 0 ? size_t(payload_len) : want_payload();
-    return UDP_BATCH * len / wire_unit_bytes(wire, nch) * wire_unit_samples(wire);
+    return UDP_BATCH * len / wire_unit_bytes(wire, nch) * wire_unit_samples(wire, nch);
 }
 
 size_t UdpRx::want_payload() const
@@ -407,7 +412,7 @@ size_t UdpRx::want_payload() const
 
 uint64_t UdpRx::bytes_to_samples(const uint64_t n) const
 {
-    return n / wire_unit_bytes(wire, nch) * wire_unit_samples(wire);
+    return n / wire_unit_bytes(wire, nch) * wire_unit_samples(wire, nch);
 }
 
 RxStats UdpRx::stats() const
@@ -510,7 +515,7 @@ void UdpRx::start_locked(const unsigned decim)
     unsigned long len = 0, block_size = 0;
     if (sscanf(reply.c_str(), "OK %lu %lu", &len, &block_size) != 2 || len == 0 ||
         len % IQNET_BURST != 0 || len > IQNET_MAX_PAYLOAD ||
-        (wire == WIRE_CS12 && len % wire_unit_bytes(wire, nch) != 0))
+        ((wire == WIRE_CS12 || wire_adlns(wire)) && len % wire_unit_bytes(wire, nch) != 0))
     {
         u.ctrl.close();
         throw Error(refusal_code(reply),
@@ -653,7 +658,8 @@ void UdpRx::accept(const uint8_t *d, const size_t len)
     const size_t plen = len - IQNET_HDR_LEN;
     // never longer than the payload_len of the START reply (path=kernel may send a
     // shorter last datagram of a short block)
-    if (plen == 0 || plen % IQNET_BURST != 0)
+    if (plen == 0 || plen % IQNET_BURST != 0 ||
+        (wire_adlns(wire) && plen % wire_unit_bytes(wire, nch) != 0))
     {
         u.st.bad++;
         return;
@@ -746,6 +752,15 @@ int UdpRx::recv(void *const *buffs, const size_t num, const size_t least_wanted,
                 return report_gap(0);
             done += cs12.take(format, buffs, done, num - done);
         }
+        else if (wire_adlns(wire))
+        {
+            const size_t n = std::min(num - done, u.plain_n - u.plain_pos);
+            for (size_t ch = 0; ch < nch; ch++)
+                rx_to_host(format, u.plain[ch].data() + 2 * u.plain_pos,
+                           static_cast<uint8_t *>(buffs[ch]) + done * host_elem_size(format), n);
+            done += n;
+            u.plain_pos += n;
+        }
         else if (u.pkt_idx < u.pkts.size() && !u.pkts[u.pkt_idx].gap)
         {
             const Net::Packet &p = u.pkts[u.pkt_idx];
@@ -772,7 +787,7 @@ int UdpRx::recv(void *const *buffs, const size_t num, const size_t least_wanted,
             size_t wanted = 0;
             if (done < least && !hurry)
             {
-                const size_t unit = wire_unit_samples(wire);
+                const size_t unit = wire_unit_samples(wire, nch);
                 wanted = (std::min(least - done, WAKE_MAX) + unit - 1) / unit * item;
             }
             const int r = fill(wanted, deadline);
@@ -802,6 +817,19 @@ int UdpRx::recv(void *const *buffs, const size_t num, const size_t least_wanted,
         if (wire == WIRE_CS12)
         {
             cs12.decode(p.data, p.len);
+            u.pkt_idx++;
+        }
+        else if (wire_adlns(wire))
+        {
+            u.plain_n = size_t(bytes_to_samples(p.len));
+            u.plain_pos = 0;
+            int16_t *rails[MAX_CHANNELS] = {nullptr, nullptr};
+            for (size_t ch = 0; ch < nch; ch++)
+            {
+                u.plain[ch].resize(2 * u.plain_n);
+                rails[ch] = u.plain[ch].data();
+            }
+            rx_unpack_adlns(wire, p.data, nch, rails, u.plain_n);
             u.pkt_idx++;
         }
     }

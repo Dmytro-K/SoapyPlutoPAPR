@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <random>
 #include <uv.h>
 #ifdef __linux__
 #include <sched.h>
@@ -157,8 +158,9 @@ public:
         }
         for (int k = 0; k < r; k++, position++)
         {
-            const bool cs8 = rx.wire_format() == WIRE_CS8;
-            const int period = cs8 ? 256 : 4096;
+            const WireFormat wire = rx.wire_format();
+            const bool cs8 = wire == WIRE_CS8;
+            const int period = cs8 ? 256 : wire == WIRE_AD8 ? 128 : wire == WIRE_AD6 ? 32 : 4096;
             const int i = (int(position % uint64_t(period)) - period / 2) * (cs8 ? 16 : 1);
             const int q = cs8 ? -i - 16 : -i - 1;
             const int16_t *const a = &buffers[0][size_t(2 * k)], *const b =
@@ -197,17 +199,18 @@ static void test_joined()
 {
     for (const bool offload : {true, false})
         for (const size_t payload : {size_t(1440), size_t(8928)})
-            for (const WireFormat wire : {WIRE_CS16, WIRE_CS8})
+            for (const WireFormat wire : {WIRE_CS16, WIRE_CS8, WIRE_AD8, WIRE_AD6})
                 for (const unsigned mask : {1u, 3u})
                 {
                     begin(std::string(offload ? "joined receives " : "no offload ") +
                           wire_mode(wire) + " mask " + std::to_string(mask) + " payload " +
                           std::to_string(payload));
                     uv_os_setenv("IQNET_UDP_OFFLOAD", offload ? "1" : "0");
-                    BoardOptions o =
-                        saw_options(80e6 / double(wire_unit_bytes(wire, mask == 3 ? 2 : 1)));
+                    const size_t nch = mask == 3 ? 2 : 1;
+                    BoardOptions o = saw_options(80e6 * double(wire_unit_samples(wire, nch)) /
+                                                 double(wire_unit_bytes(wire, nch)));
                     o.rx_gso = true;
-                    o.rx_gap_every = 300;
+                    o.rx_gap_every = 200;
                     o.rx_gap_n = 2;
                     FakeBoard board(o);
                     UdpRx rx(net_config(board, payload), HOST_CS16, wire, mask);
@@ -222,7 +225,11 @@ static void test_joined()
                     CHECK(s.lost_datagrams >= 2 * r.overflows && r.overflows > 0);
                     rx.stop();
 #ifdef __linux__
-                    CHECK((largest_receive > 16 + payload) == offload);
+                    // rounded down for ADLNS
+                    const size_t real = wire_adlns(wire) ? payload / wire_unit_bytes(wire, nch) *
+                                                               wire_unit_bytes(wire, nch)
+                                                         : payload;
+                    CHECK((largest_receive > 16 + real) == offload);
 #endif
                 }
     uv_os_unsetenv("IQNET_UDP_OFFLOAD");
@@ -242,6 +249,50 @@ static std::vector<uint8_t> datagram(const uint32_t seq, const uint64_t offset, 
     put_le(&d[4], seq, 4);
     put_le(&d[8], offset, 8);
     return d;
+}
+
+// Any bytes are a valid ADLNS datagram, and it does not depend on the one before it
+static void test_adlns()
+{
+    std::mt19937 rng(3);
+    for (const RefWire ref : {REF_AD8, REF_AD6})
+        for (const unsigned mask : {1u, 3u})
+        {
+            const WireFormat wire = ref == REF_AD8 ? WIRE_AD8 : WIRE_AD6;
+            begin(std::string("any ") + wire_mode(wire) + " mask " + std::to_string(mask));
+            const size_t nch = mask == 3 ? 2 : 1, unit = ref == REF_AD8 ? 264 : 600;
+            BoardOptions o;
+            std::vector<int16_t> want;
+            uint64_t offset = 0;
+            for (uint32_t k = 0; k < 60; k++)
+            {
+                std::vector<uint8_t> d = datagram(k, offset, (1 + rng() % (8952 / unit)) * unit);
+                for (size_t b = 16; b < d.size(); b++)
+                    d[b] = uint8_t(rng());
+                const std::vector<int16_t> x =
+                    ref_decode_tx(ref, nch, d.data() + 16, d.size() - 16);
+                want.insert(want.end(), x.begin(), x.end());
+                offset += d.size() - 16;
+                o.rx_raw.push_back(d);
+                if (k == 30)  // half of a group: not of this stream
+                    o.rx_raw.push_back(datagram(k + 1, offset, unit / 2));
+            }
+            FakeBoard board(o);
+            UdpRx rx(net_config(board, 8952), HOST_CS16, wire, mask);
+            rx.start(1);
+            std::vector<int16_t> got, a(2 * 3000), b(2 * 3000);
+            void *ptrs[2] = {a.data(), b.data()};
+            int n;
+            while ((n = rx.recv(ptrs, 1 + rng() % 3000, 1, 200000)) > 0)
+                for (size_t k = 0; k < size_t(n); k++)
+                    for (const std::vector<int16_t> *const s : {&a, &b})
+                        if (s == &a || nch == 2)
+                            got.insert(got.end(), {(*s)[2 * k], (*s)[2 * k + 1]});
+            CHECK(n == IQNET_ERR_TIMEOUT);
+            CHECK(got.size() == want.size() && got == want);
+            CHECK(rx.stats().bad == 1 && rx.stats().gaps == 0 && rx.stats().datagrams == 60);
+        }
+    printf("ADLNS datagrams\n");
 }
 
 // The first byte of every sample pair tells the datagram it is from
@@ -697,6 +748,7 @@ int main(int argc, char **)
 {
     set_log(IQNET_LOG_DEBUG, keep_log, argc > 1 ? &failures : nullptr);
     test_joined();
+    test_adlns();
     test_too_long();
     test_hang_up_with_data();
     test_stop_with_full_ring();

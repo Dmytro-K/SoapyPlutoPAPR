@@ -39,6 +39,10 @@ SoapyPlutoSDR::SoapyPlutoSDR(const SoapySDR::Kwargs &args)
         wire_format = WireFormat::WIRE_CS8;
     else if (format.compare(0, 4, "CS12") == 0)
         wire_format = WireFormat::WIRE_CS12;
+    else if (format.compare(0, 3, "AD8") == 0)
+        wire_format = WireFormat::WIRE_AD8;
+    else if (format.compare(0, 3, "AD6") == 0)
+        wire_format = WireFormat::WIRE_AD6;
 
     parse_iqnet_args(args);
     radio->offer_factor(DIR_RX, factor_settable(SOAPY_SDR_RX));
@@ -91,6 +95,9 @@ void SoapyPlutoSDR::parse_iqnet_args(const SoapySDR::Kwargs &args)
     if (tx_transport != "iio" && tx_transport != "udp")
         throw std::runtime_error("invalid tezuka_tx_transport=" + tx_transport + " (iio or udp)");
     net.tx_enabled = tx_transport == "udp";
+    if (wire_adlns(wire_format) && !net.pl)
+        throw std::runtime_error("tezuka_format=" + args.at("tezuka_format") +
+                                 " needs tezuka_transport=udp and tezuka_udp_path=pl");
 
     if (!net.enabled && !net.tx_enabled)
         return;

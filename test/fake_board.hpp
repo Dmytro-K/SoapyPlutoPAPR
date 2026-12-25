@@ -20,28 +20,38 @@ enum RefWire
 {
     REF_CS16,
     REF_CS12,
-    REF_CS8
+    REF_CS8,
+    REF_AD8,  // ADLNS
+    REF_AD6
 };
+
+// bytes and samples per channel of the smallest piece that can be decoded
+size_t ref_unit_bytes(RefWire wire, size_t nch);
+size_t ref_unit_samples(RefWire wire);
 
 struct RefIq
 {
     int i, q;
 };
 
-// encode frames of nch samples (chan[c][n]); n is a multiple of 8 for CS12
+// Encode frames of nch samples (chan[c][n]); n is a multiple of 8 for CS12 and of 32 for ADLNS.
+// ADLNS without prediction: small integers (AD8 up to 64, AD6 up to 16) are coded exactly.
 std::vector<uint8_t> ref_encode(RefWire wire, const std::vector<std::vector<RefIq>> &chan);
 
 // one CS12 sync burst for nch channels
 std::vector<uint8_t> ref_sync_burst(size_t nch, uint32_t counter);
 
 // 16 bit samples (12 and 8 bit ones aligned to the high end) of whole wire units, A before B
-std::vector<int16_t> ref_decode_tx(RefWire wire, size_t nch, const uint8_t *d, size_t len);
+// `previous` is the state of ADLNS, the last sample of every rail: 0 at the start of a stream.
+std::vector<int16_t> ref_decode_tx(RefWire wire, size_t nch, const uint8_t *d, size_t len,
+                                   int *previous = nullptr);
 
 // ------------------------------------------------------------ board
 enum RxPattern
 {
     PATTERN_NONE,
     // 12 bit on wire CS16 and CS12: I = n % 4096 - 2048; 8 bit on CS8: I = n % 256 - 128.
+    // ADLNS, so that it is coded exactly: I = n % 128 - 64 and n % 32 - 16.
     // Q = -1 - I. Channel B is A with I and Q swapped.
     PATTERN_SAW,
     // exp(j 2 pi n / 16), half of the full scale; channel B is A with I and Q swapped
@@ -60,6 +70,7 @@ struct BoardOptions
     bool old_firmware = false;  // no CAPS, TXSTART, channels= or decim=
     bool tx = true;
     unsigned decim = 8, interp = 8, channels = 2;
+    bool adlns = true;
     bool busy = false;  // START and TXSTART answer ERR busy
     int refuse = 0;     // so many first connections get ERR busy and are closed at once
 

@@ -1425,6 +1425,49 @@ static void test_capabilities()
         CHECK(contains(error_of([&] { open_device("interpolation=2"); }),
                        "tezuka_tx_transport=udp"));
     }
+    for (const char *format : {"AD8-B32", "AD6-B32"})
+    {
+        context = format;
+        const std::string mode = format == std::string("AD8-B32") ? "ad8-b32" : "ad6-b32";
+        const std::string arg = std::string("tezuka_format=") + format;
+        BoardOptions o;
+        o.rx_pattern = PATTERN_SAW;
+        o.phy_rate = [] { return 5e6; };
+        FakeBoard board(o);
+        const Dev dev = open_device(udp_args(board, arg));
+        SoapySDR::Stream *rx = dev->setupStream(SOAPY_SDR_RX, SOAPY_SDR_CS16, {0, 1});
+        SoapySDR::Stream *tx = dev->setupStream(SOAPY_SDR_TX, SOAPY_SDR_CS16);
+        CHECK(dev->activateStream(rx) == 0 && dev->activateStream(tx) == 0);
+        const std::vector<std::string> sent = board.commands();
+        CHECK(contains(sent[sent.size() - 2], " " + mode + " path=pl channels=3 payload=") &&
+              contains(sent.back(), "TXSTART ") && contains(sent.back(), " " + mode));
+        const RxRun r = read_all(*dev, rx, SOAPY_SDR_CS16, 2, 20000);
+        CHECK(r.samples >= 20000);
+        const int period = mode == "ad8-b32" ? 128 : 32;
+        for (size_t k = 0; k < r.samples; k++)
+        {
+            const int i = int(k) % period - period / 2;
+            if (!rx_matches(SOAPY_SDR_CS16, &r.data[0][4 * k], {i, -1 - i}) ||
+                !rx_matches(SOAPY_SDR_CS16, &r.data[1][4 * k], {-1 - i, i}))
+            {
+                CHECK(!"RX sample mismatch");
+                break;
+            }
+        }
+        dev->closeStream(rx);
+        dev->closeStream(tx);
+        CHECK(contains(error_of([&] { open_device(arg); }), "tezuka_udp_path=pl"));
+        CHECK(contains(
+            error_of([&] { open_device(udp_args(board, arg + ",tezuka_udp_path=kernel")); }),
+            "tezuka_udp_path=pl"));
+
+        o.adlns = false;
+        FakeBoard plain(o);
+        const Dev old = open_device(udp_args(plain, arg));
+        for (const int direction : {SOAPY_SDR_RX, SOAPY_SDR_TX})
+            CHECK(contains(error_of([&] { old->setupStream(direction, SOAPY_SDR_CS16); }),
+                           std::string("no ") + format));
+    }
     {
         context = "busy";
         BoardOptions o;

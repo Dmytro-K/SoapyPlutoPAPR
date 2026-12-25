@@ -20,7 +20,7 @@ except ImportError:
 
 TX, RX = 0, 1
 CF32, CS16, CS12, CS8 = range(4)  # formats; the wire formats are CS16 = 0, CS12 = 1, CS8 = 2
-WIRE_CS16, WIRE_CS12, WIRE_CS8, WIRE_AUTO = range(4)
+WIRE_CS16, WIRE_CS12, WIRE_CS8, WIRE_AUTO, WIRE_AD8, WIRE_AD6 = range(6)
 TIMEOUT, STREAM, OVERFLOW, NOT_SUPPORTED = -1, -2, -4, -5
 INVALID, CONNECT, BUSY, NO_LIBIIO, RADIO = -20, -21, -23, -24, -25
 NO_RADIO, RADIO_OPTIONAL, ANY_PORT = 1, 2, 4
@@ -276,7 +276,12 @@ def test_wire_auto(dev):
             (14.6e6, 3, WIRE_CS16), (14.7e6, 3, WIRE_CS12), (19.6e6, 3, WIRE_CS8)):
         assert wires(rate, channels) == (wire, wire), (rate, channels, wire)
     assert not any("do not fit" in t for _, t in log)
-    assert wires(58.6e6, 1) == (WIRE_CS8, WIRE_CS8)
+    # and where nothing else fits, with 1200 bytes 74.13 MSPS
+    assert wires(58.6e6, 1) == (WIRE_AD6, WIRE_AD6)
+    assert wires(61.44e6, 1) == (WIRE_AD6, WIRE_AD6)
+    assert wires(37e6, 3) == (WIRE_AD6, WIRE_AD6)
+    assert not any("do not fit" in t for _, t in log)
+    assert wires(37.2e6, 3) == (WIRE_CS8, WIRE_CS8)
     assert sum(level == 4 and "do not fit" in t and "may be lost" in t for level, t in log) == 2
 
     r, jumbo = open_device(payload=8952)  # 30.67 MSPS
@@ -290,8 +295,8 @@ def test_wire_auto(dev):
 def test_rx_data(dev):
     """Every format and wire format: the pattern without a break, at the right speed."""
     set_rate(dev, RX, 4e6)
-    for wire in (WIRE_CS16, WIRE_CS12, WIRE_CS8):
-        period, step = (256, 16) if wire == WIRE_CS8 else (4096, 1)
+    for wire, period, step in ((WIRE_CS16, 4096, 1), (WIRE_CS12, 4096, 1), (WIRE_CS8, 256, 16),
+                               (WIRE_AD8, 128, 1), (WIRE_AD6, 32, 1)):
         for fmt, flags, scale in ((CF32, 1, 1 / 2048), (CS16, 0, 1), (CS16, 1, 16)):
             begin = time.monotonic()
             check(lib.iqnet_rx_start(dev, stream(fmt, wire, 3, flags)))
@@ -317,8 +322,10 @@ def test_rx_data(dev):
 def test_min_samples(dev):
     set_rate(dev, RX, 1e6)
     a = np.zeros((1000000, 2), np.int16)
-    for wire, sample, pad in ((WIRE_CS16, 4, 0), (WIRE_CS12, 3, 8), (WIRE_CS8, 2, 0)):
-        period = 256 if wire == WIRE_CS8 else 4096
+    for wire, period, lost_n, payload, pad in (
+            (WIRE_CS16, 4096, 360, 1440, 0), (WIRE_CS12, 4096, 480, 1440, 8),
+            (WIRE_CS8, 256, 720, 1440, 0), (WIRE_AD8, 128, 640, 1320, 0),
+            (WIRE_AD6, 32, 768, 1200, 0)):
         shift = 16 if wire == WIRE_CS8 else 1
         check(lib.iqnet_rx_start(dev, stream(CS16, wire)))
         assert 0 < check(lib.iqnet_rx_read(dev, pointers(a), len(a), 0, 1000)) < 20000
@@ -343,8 +350,8 @@ def test_min_samples(dev):
                 last = int(a[check(r) - 1, 0]) // shift
             s = rx_stats(dev)
             assert r == OVERFLOW, r
-            assert s.gaps == before.gaps + 1 and s.last_gap == lost * 1440 // sample, s.last_gap
-            assert s.lost_bytes - before.lost_bytes == lost * 1440
+            assert s.gaps == before.gaps + 1 and s.last_gap == lost * lost_n, s.last_gap
+            assert s.lost_bytes - before.lost_bytes == lost * payload
             assert s.lost_datagrams - before.lost_datagrams == (lost if "GAP" in command else 0)
             n = check(lib.iqnet_rx_read(dev, pointers(a), 1000, 1, 1000))
             jump = (int(a[0, 0]) // shift - last - 1 - s.last_gap) % period
@@ -415,6 +422,27 @@ def test_tx_data(dev, recorded):
     assert lib.iqnet_tx_wait_event(dev, 0) == STREAM
 
 
+def test_tx_adlns(dev, recorded):
+    """The same for the codecs, which leave noise. A full burst and its end, both channels."""
+    set_rate(dev, TX, 2e6)
+    n = 50001
+    t = np.arange(n)
+    for wire, least in ((WIRE_AD8, 45), (WIRE_AD6, 33)):
+        for nch in (1, 2):
+            tones = [0.9 * np.exp(2j * np.pi * f * t) for f in (0.013, 0.31)[:nch]]
+            x = [np.stack((s.real, s.imag), 1).astype(np.float32) for s in tones]
+            check(lib.iqnet_tx_start(dev, stream(CF32, wire, 2**nch - 1)))
+            assert tx_stats(dev).wire == wire
+            assert lib.iqnet_tx_write(dev, pointers(*x), n, END_BURST, 5000) == n
+            check(lib.iqnet_tx_stop(dev, 0))
+            played = np.fromfile(recorded, "<i2").reshape(-1, nch, 2).astype(float)
+            assert n <= len(played) < n + 6000 and np.abs(played[n + 200:]).max(initial=0) < 200
+            for ch in range(nch):
+                want = x[ch] * 32767.0
+                snr = 10 * np.log10((want**2).sum() / ((played[:n, ch] - want)**2).sum())
+                assert snr > least, (wire, nch, ch, snr)
+
+
 def test_struct_size(dev):
     bad = Stream(struct_size=8)
     assert lib.iqnet_rx_start(dev, C.byref(bad)) == INVALID
@@ -423,7 +451,7 @@ def test_struct_size(dev):
         f = lib.iqnet_rx_get_stats if isinstance(s, RxStats) else lib.iqnet_tx_get_stats
         assert f(dev, C.byref(s)) == INVALID
     assert lib.iqnet_rx_start(dev, stream(flags=2)) == INVALID
-    assert lib.iqnet_rx_start(dev, stream(wire=4)) == INVALID
+    assert lib.iqnet_rx_start(dev, stream(wire=6)) == INVALID
 
     class Newer(C.Structure):  # a program built against a later header
         _fields_ = Stream._fields_ + [("news", C.c_uint32)]
@@ -448,6 +476,7 @@ test_min_samples(device)
 test_stop_wakes_reader(device)
 test_end_by_board(device)
 test_tx_data(device, sys.argv[2])
+test_tx_adlns(device, sys.argv[2])
 test_struct_size(device)
 lib.iqnet_close(device)
 assert any("streaming cs12" in t for _, t in log), log

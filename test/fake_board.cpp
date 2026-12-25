@@ -30,10 +30,122 @@ static std::vector<uint8_t> bits12(const std::vector<int> &x)
     return out;
 }
 
+static bool is_adlns(const RefWire wire)
+{
+    return wire == REF_AD8 || wire == REF_AD6;
+}
+
+size_t ref_unit_bytes(const RefWire wire, const size_t nch)
+{
+    switch (wire)
+    {
+        case REF_CS16:
+            return 4 * nch;
+        case REF_CS12:
+            return 24 * nch;
+        case REF_CS8:
+            return 2 * nch;
+        case REF_AD8:
+            return 2 * 33 * nch;
+        case REF_AD6:
+            return 2 * 25 * nch;
+    }
+    return 0;
+}
+
+size_t ref_unit_samples(const RefWire wire)
+{
+    return is_adlns(wire) ? 32 : wire == REF_CS12 ? 8 : 1;
+}
+
+// The value of an ADLNS code, from the formula instead of tables: integers up to the first
+// quarter of the codes, then steps of a constant ratio, both times 2^scale
+static int adlns_value(const RefWire wire, const unsigned code, const unsigned scale)
+{
+    const int half = wire == REF_AD8 ? 128 : 32, linear = half / 2;
+    const int number = int(code) % half;
+    const double resolution = wire == REF_AD8 ? 256 : 1024;
+    double level = number;
+    if (number > linear)
+        level =
+            std::floor(linear * std::pow(1 + 1.0 / linear, number - linear) * resolution + 0.5) /
+            resolution;
+    const int v = int(std::floor(level * double(1u << std::min(scale, 12u)) + 0.5));
+    return int(code) >= half ? -v : v;
+}
+
+// one rail, without prediction, with the code that is closest
+static std::vector<uint8_t> adlns_block(const RefWire wire, const std::vector<int> &x)
+{
+    const unsigned bits = wire == REF_AD8 ? 8 : 6, top = (1u << (bits - 1)) - 1;
+    int peak = 0;
+    for (const int v : x)
+        peak = std::max(peak, std::abs(v));
+    unsigned scale = 0;
+    while (adlns_value(wire, top, scale) < peak)
+        scale++;
+    std::vector<uint8_t> out(1 + 4 * bits, 0);
+    out[0] = uint8_t(0x80 | scale);
+    for (size_t k = 0; k < x.size(); k++)
+    {
+        unsigned best = 0;
+        for (unsigned code = 0; code < 1u << bits; code++)
+            if (std::abs(adlns_value(wire, code, scale) - x[k]) <
+                std::abs(adlns_value(wire, best, scale) - x[k]))
+                best = code;
+        for (unsigned bit = 0; bit < bits; bit++)
+        {
+            const size_t at = k * bits + bit;
+            out[1 + at / 8] = uint8_t(out[1 + at / 8] | (best >> bit & 1) << (at % 8));
+        }
+    }
+    return out;
+}
+
+static std::vector<int16_t> adlns_decode_all(const RefWire wire, const size_t nch,
+                                             const uint8_t *d, const size_t len, int *previous)
+{
+    const unsigned bits = wire == REF_AD8 ? 8 : 6;
+    const size_t rails = 2 * nch, bytes = 1 + 4 * bits;
+    const size_t units = len / (rails * bytes);
+    std::vector<int16_t> out(units * 32 * rails);
+    for (size_t b = 0; b < units * rails; b++, d += bytes)
+    {
+        int &y = previous[b % rails];
+        if (d[0] & 0x40)
+            y = 0;
+        for (size_t k = 0; k < 32; k++)
+        {
+            unsigned code = 0;
+            for (unsigned bit = 0; bit < bits; bit++)
+                code |= (d[1 + (k * bits + bit) / 8] >> ((k * bits + bit) % 8) & 1u) << bit;
+            // 15/16 of the last value, rounded
+            const int p = d[0] & 0x80 ? 0 : y - int(std::floor((y + 8) / 16.0));
+            y = std::min(std::max(p + adlns_value(wire, code, d[0] & 15), -32768), 32767);
+            out[(b / rails * 32 + k) * rails + b % rails] = int16_t(y);
+        }
+    }
+    return out;
+}
+
 std::vector<uint8_t> ref_encode(const RefWire wire, const std::vector<std::vector<RefIq>> &chan)
 {
     std::vector<uint8_t> out;
     const size_t n = chan[0].size();
+    if (is_adlns(wire))
+    {
+        for (size_t k = 0; k < n; k += 32)
+            for (const auto &c : chan)
+                for (const bool q : {false, true})
+                {
+                    std::vector<int> x;
+                    for (size_t j = k; j < k + 32; j++)
+                        x.push_back(q ? c[j].q : c[j].i);
+                    const std::vector<uint8_t> b = adlns_block(wire, x);
+                    out.insert(out.end(), b.begin(), b.end());
+                }
+        return out;
+    }
     if (wire == REF_CS12)
     {
         for (size_t k = 0; k < n; k += 8)
@@ -90,9 +202,14 @@ std::vector<uint8_t> ref_sync_burst(const size_t nch, const uint32_t counter)
 }
 
 std::vector<int16_t> ref_decode_tx(const RefWire wire, const size_t nch, const uint8_t *d,
-                                   const size_t len)
+                                   const size_t len, int *previous)
 {
     std::vector<int16_t> out;
+    if (is_adlns(wire))
+    {
+        int zero[4] = {0, 0, 0, 0};
+        return adlns_decode_all(wire, nch, d, len, previous != nullptr ? previous : zero);
+    }
     if (wire == REF_CS8)
     {
         for (size_t k = 0; k < len; k++)
@@ -296,13 +413,19 @@ std::string FakeBoard::handle(const std::string &line, const Socket conn)
     s >> cmd;
     if (cmd == "START" || cmd == "TXSTART")
         s >> udp_port >> mode;
-    const RefWire wire = mode == "cs12" ? REF_CS12 : mode == "cs8" ? REF_CS8 : REF_CS16;
+    const RefWire wire = mode == "cs12"      ? REF_CS12
+                         : mode == "cs8"     ? REF_CS8
+                         : mode == "ad8-b32" ? REF_AD8
+                         : mode == "ad6-b32" ? REF_AD6
+                                             : REF_CS16;
     const unsigned mask = unsigned(std::stoul(option(line, "channels", "1")));
 
     if (cmd == "CAPS" && !opt.old_firmware)
         return "CAPS pl=1 tx=" + std::to_string(opt.tx) + " decim=" + std::to_string(opt.decim) +
                " interp=" + std::to_string(opt.interp) +
-               " channels=" + std::to_string(opt.channels);
+               " channels=" + std::to_string(opt.channels) + (opt.adlns ? " adlns=1" : "");
+    if (is_adlns(wire) && (!opt.adlns || (cmd == "START" && option(line, "path", "") != "pl")))
+        return "ERR no ADLNS";
     if (cmd == "START")
     {
         const size_t payload = std::stoul(option(line, "payload", "1440"));
@@ -312,7 +435,11 @@ std::string FakeBoard::handle(const std::string &line, const Socket conn)
             return "ERR unknown option";
         if (opt.busy || rx_on)
             return "ERR busy";
-        if (payload % (wire == REF_CS12 && mask == 3 ? 48 : 24) != 0)
+        const size_t unit = wire == REF_AD8                 ? 264
+                            : wire == REF_AD6               ? 600
+                            : wire == REF_CS12 && mask == 3 ? 48
+                                                            : 24;
+        if (payload % unit != 0)
             return "ERR bad payload";
         if (opt.rx_stream)
             opt.rx_stream(wire, mask);  // let it be made before the stream starts
@@ -352,10 +479,8 @@ std::string FakeBoard::handle(const std::string &line, const Socket conn)
         tx_desc.clear();
         tx_fifo.clear();
         tx_fifo_pos = 0;
-        tx_sample_bytes = (wire == REF_CS12  ? 3.0
-                           : wire == REF_CS8 ? 2.0
-                                             : 4.0) *
-                          (mask == 3 ? 2.0 : 1.0) / std::stod(option(line, "interp", "1"));
+        tx_sample_bytes = double(ref_unit_bytes(wire, mask == 3 ? 2 : 1)) /
+                          double(ref_unit_samples(wire)) / std::stod(option(line, "interp", "1"));
         if (opt.tx_begin)
             opt.tx_begin(wire, mask);
         tx_host_port = uint16_t(udp_port);
@@ -451,7 +576,7 @@ void FakeBoard::rx_run(const uint16_t port, const size_t payload, const RefWire 
 namespace
 {
 
-// The byte stream of a pattern, made of units of 8 samples
+// The byte stream of a pattern, made of units of 8 samples (ADLNS: 32)
 class PatternStream
 {
 public:
@@ -462,6 +587,10 @@ public:
         for (int n = 0; n < PERIOD; n++)
         {
             RefIq v;
+            const int period = wire == REF_CS8   ? 256
+                               : wire == REF_AD8 ? 128
+                               : wire == REF_AD6 ? 32
+                                                 : PERIOD;
             if (pattern == PATTERN_TONE)
             {
                 const double full = wire == REF_CS8 ? 63.5 : 1023.5, w = 2 * M_PI * (n % 16) / 16;
@@ -469,7 +598,7 @@ public:
             }
             else
             {
-                v.i = wire == REF_CS8 ? n % 256 - 128 : n - 2048;
+                v.i = n % period - period / 2;
                 v.q = ~v.i;
             }
             s[0].push_back(v);
@@ -477,12 +606,9 @@ public:
                 s[1].push_back({v.q, v.i});
         }
         table = ref_encode(wire, s);
-        unit = table.size() / UNITS;
+        units = PERIOD / (sync ? 8 : std::max<size_t>(8, ref_unit_samples(wire)));
+        unit = table.size() / units;
         next();
-    }
-    size_t unit_bytes() const
-    {
-        return unit;
     }
     void fill(uint8_t *dst, size_t len)
     {
@@ -500,7 +626,6 @@ public:
 
 private:
     static constexpr int PERIOD = 4096;
-    static constexpr size_t UNITS = PERIOD / 8;
 
     void next()
     {
@@ -512,7 +637,7 @@ private:
         }
         else
         {
-            now = &table[data_units++ % UNITS * unit];
+            now = &table[data_units++ % units * unit];
         }
         count++;
     }
@@ -520,7 +645,7 @@ private:
     const bool sync;
     const size_t nch;
     std::vector<uint8_t> table, burst;
-    size_t unit = 0, used = 0;
+    size_t units = 0, unit = 0, used = 0;
     const uint8_t *now = nullptr;
     uint64_t count = 0, data_units = 0;
 };
@@ -536,7 +661,8 @@ void FakeBoard::rx_run_pattern(const uint16_t port, const size_t payload, const 
     const size_t batch = std::min<size_t>(64, 65000 / stride);
     std::vector<uint8_t> slab(batch * stride);
     PatternStream stream(opt.rx_pattern, wire, mask == 3 ? 2 : 1);
-    const double sample_bytes = double(stream.unit_bytes()) / 8;
+    const double sample_bytes =
+        double(ref_unit_bytes(wire, mask == 3 ? 2 : 1)) / double(ref_unit_samples(wire));
     const uint64_t last = opt.rx_samples != 0
                               ? uint64_t(double(opt.rx_samples) * sample_bytes) / payload
                               : UINT64_MAX;

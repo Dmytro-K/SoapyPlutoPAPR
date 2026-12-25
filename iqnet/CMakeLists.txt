@@ -45,8 +45,8 @@ if(WIN32)
     target_compile_definitions(iqnet_options INTERFACE NOMINMAX WIN32_LEAN_AND_MEAN)
 endif()
 
-add_library(iqnet_core STATIC common.cpp convert.cpp cs12.cpp loop.cpp net.cpp radio.cpp rx.cpp
-    tx.cpp udp.cpp)
+add_library(iqnet_core STATIC adlns.cpp common.cpp convert.cpp cs12.cpp loop.cpp net.cpp radio.cpp
+    rx.cpp tx.cpp udp.cpp)
 target_include_directories(iqnet_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(iqnet_core PUBLIC IQNET_STATIC)
 target_link_libraries(iqnet_core PUBLIC Threads::Threads PRIVATE iqnet_uv

@@ -163,7 +163,8 @@ static std::vector<SoapySDR::Kwargs> find_PlutoSDR(const SoapySDR::Kwargs &args)
 
         if (args.count("tezuka_format") != 0)
         {
-            options["tezuka_format"] = args.at("tezuka_format");  // CS8 or CS16
+            options["tezuka_format"] =
+                args.at("tezuka_format");  // CS16, CS12, CS8, AD8-B32, AD6-B32
         }
 
         options["device"] = "PlutoSDR";
