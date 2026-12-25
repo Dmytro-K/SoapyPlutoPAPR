@@ -67,6 +67,11 @@ it's recommended that you adjust the `xo_correction` value with the observed PPM
 | `tezuka_udp_rcvbuf` | bytes, default 32 MiB | socket receive buffer (Linux: needs `net.core.rmem_max` at least this big, or CAP_NET_ADMIN), and size of the ring in the process (at least 1 MiB). The reader may be late by what the ring holds |
 | `tezuka_udp_blocks`, `tezuka_udp_block_size`, `tezuka_udp_gso` | integers (blocks 1..64, block_size a multiple of the payload up to 16 MiB, gso 0..44) | `tezuka_udp_path=kernel` only, passed to the board as `START ... blocks= block_size= gso=` |
 
+A search (`SoapySDRUtil --find`, the device list of a program) shows a board with the FPGA streamer
+twice: once for libiio, and once as "UDP: ...", with `tezuka_transport=udp` and
+`tezuka_udp_path=pl` set. For that the search connects to TCP port 30433 of every device found on the
+network, for at most a second. The search does not ask if it is given one of these two arguments.
+
 Everything over the FPGA streamer, in both directions, on one line:
 
 ```

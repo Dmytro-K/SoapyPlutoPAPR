@@ -1,6 +1,7 @@
 #include "SoapyPlutoSDR.hpp"
 #include <SoapySDR/Registry.hpp>
 #include <chrono>
+#include <cstdlib>
 #include <sstream>
 #include <thread>
 #ifdef HAS_LIBUSB1
@@ -8,6 +9,60 @@
 #endif
 
 static std::vector<SoapySDR::Kwargs> results;
+
+// how long the search waits for the iqnet service of one device
+static constexpr int FIND_TIMEOUT_MS = 1000;
+
+/**
+ * Adds a found device to the results, and a second time with the UDP transport if its FPGA can
+ * stream. Programs that only offer a list, such as Gqrx, can use it that way. The entry for libiio
+ * comes first: SoapySDR opens the first one that fits.
+ * @param found   the arguments to open the device through libiio
+ * @param host    its address, empty if it is not on the network
+ * @param wanted  the arguments of the search
+ */
+static void add_device(const SoapySDR::Kwargs &found, const std::string &host,
+                       const SoapySDR::Kwargs &wanted)
+{
+    results.push_back(found);
+
+    // the caller has chosen the transport: these arguments go to the device as they are
+    if (host.empty() || wanted.count("tezuka_transport") != 0 ||
+        wanted.count("tezuka_udp_path") != 0)
+        return;
+
+    SoapySDR::Kwargs udp = found;
+    udp["label"] = "UDP: " + udp["label"];  // in front: lists cut long names at the end
+    for (const auto &result : results)
+        if (result.at("label") == udp["label"])
+            return;  // another backend has found it already
+
+    NetConfig net;
+    net.host = host;
+    net.connect_timeout_ms = FIND_TIMEOUT_MS;
+    if (wanted.count("tezuka_udp_ctrl_port") != 0)
+    {
+        const std::string &port = wanted.at("tezuka_udp_ctrl_port");
+        net.ctrl_port = uint16_t(std::strtoul(port.c_str(), nullptr, 0));
+        udp["tezuka_udp_ctrl_port"] = port;
+    }
+    Caps caps;
+    std::string err;
+    if (!query_caps(net, caps, err))
+    {
+        SoapySDR_logf(SOAPY_SDR_DEBUG, "no iqnet service: %s", err.c_str());
+        return;
+    }
+    if (!caps.pl)
+        return;
+
+    udp["tezuka_transport"] = "udp";
+    udp["tezuka_udp_path"] = "pl";
+    if (!caps.tx)
+        udp["tezuka_tx_transport"] = "iio";
+    results.push_back(udp);
+}
+
 static std::vector<SoapySDR::Kwargs> find_PlutoSDR(const SoapySDR::Kwargs &args)
 {
 
@@ -131,7 +186,7 @@ static std::vector<SoapySDR::Kwargs> find_PlutoSDR(const SoapySDR::Kwargs &args)
             label_str << options["device"] << " #0 " << options["hostname"];
             options["label"] = label_str.str();
 
-            results.push_back(options);
+            add_device(options, options["hostname"], args);
             if (ctx != nullptr)
                 iio_context_destroy(ctx);
         }
@@ -162,7 +217,7 @@ static std::vector<SoapySDR::Kwargs> find_PlutoSDR(const SoapySDR::Kwargs &args)
                             label_str << options["device"] << " #" << i << " " << options["uri"];
                             options["label"] = label_str.str();
 
-                            results.push_back(options);
+                            add_device(options, host_from_uri(options["uri"]), args);
                         }
                     }
 
