@@ -99,6 +99,12 @@ private:
 
 std::string host_from_uri(const std::string &uri);  // "" if it is not a network URI
 
+/**
+ * The URI with the IPv4 address instead of the name, or as it is if there is nothing to look up.
+ * libiio asks for IPv6 too, and for a board that has none mDNS answers only after 5 seconds.
+ */
+std::string ipv4_uri(const std::string &uri);
+
 // What the board can do (CAPS). Firmware that does not know the command has the defaults.
 struct Caps
 {

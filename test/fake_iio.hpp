@@ -18,6 +18,8 @@ struct FakeIio
     std::function<void(uint8_t *, size_t)> rx_source;  // fills one RX buffer
     std::vector<uint8_t> tx_data;                      // everything pushed to TX
     size_t tx_pushes = 0;
+    size_t scans = 0;                  // searches for devices
+    std::vector<std::string> opened;   // URIs of the contexts
     std::vector<std::string> enabled;  // channels enabled when the last buffer was created
 
     void reset()

@@ -5,6 +5,8 @@
 #include "fake_board.hpp"
 #include "fake_iio.hpp"
 
+#include <SoapySDR/Registry.hpp>
+
 #include <algorithm>
 #include <climits>
 #include <cmath>
@@ -1607,6 +1609,39 @@ static void test_shared_context()
     printf("shared context\n");
 }
 
+static void test_find()
+{
+    context = "find";
+    const SoapySDR::FindFunction find = SoapySDR::Registry::listFindFunctions().at("tezuka");
+    FakeBoard board((BoardOptions()));
+    const std::string port = ",tezuka_udp_ctrl_port=" + std::to_string(board.port());
+    const auto search = [&](const std::string &args) {
+        fake_iio.reset();
+        return find(SoapySDR::KwargsFromString(args + port));
+    };
+
+    // SoapySDR searches before every open: with an address that must not search the network
+    for (const std::string address : {"uri=ip:127.0.0.1", "hostname=127.0.0.1"})
+    {
+        const auto found = search(address + ",tezuka_transport=udp,tezuka_udp_path=pl");
+        CHECK(found.size() == 1 && fake_iio.scans == 0);
+        CHECK(fake_iio.opened == std::vector<std::string>{"ip:127.0.0.1"});
+        CHECK(search(address).size() == 2);  // libiio, and the FPGA
+    }
+    CHECK(search("uri=ip:127.0.0.1").at(0).at("uri") == "ip:127.0.0.1");
+
+    // a name is looked up for libiio, but stays in the arguments
+    const auto named = search("uri=ip:localhost");
+    CHECK(named.size() == 2 && named.at(0).at("uri") == "ip:localhost");
+    CHECK(fake_iio.opened == std::vector<std::string>{"ip:127.0.0.1"});
+
+    CHECK(!search("").empty() && fake_iio.scans > 0);
+    CHECK(ipv4_uri("ip:localhost:30431") == "ip:127.0.0.1:30431");
+    CHECK(ipv4_uri("ip:[::1]") == "ip:[::1]" && ipv4_uri("usb:1.2.5") == "usb:1.2.5");
+    CHECK(ipv4_uri("ip:no-such-host.invalid") == "ip:no-such-host.invalid");
+    printf("find\n");
+}
+
 int main(int argc, char **argv)
 {
     // the tests provoke warnings and errors on purpose
@@ -1616,6 +1651,7 @@ int main(int argc, char **argv)
     test_capabilities();
     test_radio_defaults();
     test_shared_context();
+    test_find();
     test_tx_iio();
     test_rx_iio();
     test_rx_udp();

@@ -2,7 +2,6 @@
 #include <SoapySDR/Registry.hpp>
 #include <chrono>
 #include <cstdlib>
-#include <sstream>
 #include <thread>
 #ifdef HAS_LIBUSB1
 #include <libusb.h>
@@ -63,11 +62,69 @@ static void add_device(const SoapySDR::Kwargs &found, const std::string &host,
     results.push_back(udp);
 }
 
+// It may be some other sensor.
+static bool is_pluto(iio_context *ctx)
+{
+    return iio_context_find_device(ctx, "ad9361-phy") != nullptr &&
+           iio_context_find_device(ctx, "cf-ad9361-lpc") != nullptr &&
+           iio_context_find_device(ctx, "cf-ad9361-dds-core-lpc") != nullptr;
+}
+
+/**
+ * The device at an address the caller knows. SoapySDR searches before it opens a device, with the
+ * same arguments, so without this every start would wait for a search of the whole network.
+ */
+static void find_at(const std::string &uri, const SoapySDR::Kwargs &args)
+{
+    iio_context *ctx = iio_create_context_from_uri(ipv4_uri(uri).c_str());
+    if (ctx == nullptr)
+    {
+        SoapySDR_logf(SOAPY_SDR_DEBUG, "no device at %s", uri.c_str());
+        return;
+    }
+    if (is_pluto(ctx))
+    {
+        SoapySDR::Kwargs options;
+        for (const char *key : {"uri", "hostname", "tezuka_format"})
+            if (args.count(key) != 0)
+                options[key] = args.at(key);
+        options["device"] = "PlutoSDR";
+        options["label"] = "PlutoSDR #0 " + host_from_uri(uri);
+        add_device(options, host_from_uri(uri), args);
+    }
+    iio_context_destroy(ctx);
+}
+
+/**
+ * The URI of a search result. A board with two network interfaces is found once on each, both
+ * times under the same name, which leads to only one of them. Then the address is taken, with
+ * which the description begins.
+ */
+static std::string found_uri(iio_context_info **info, const ssize_t n, const ssize_t index)
+{
+    const std::string uri = iio_context_info_get_uri(info[index]);
+    ssize_t same = 0;
+    for (ssize_t i = 0; i < n; i++)
+        same += uri == iio_context_info_get_uri(info[i]);
+    const std::string description = iio_context_info_get_description(info[index]);
+    const std::string address = description.substr(0, description.find(' '));
+    const bool ipv4 = address.find('.') != std::string::npos &&
+                      address.find_first_not_of("0123456789.") == std::string::npos;
+    return same > 1 && ipv4 && !host_from_uri(uri).empty() ? "ip:" + address : uri;
+}
+
 static std::vector<SoapySDR::Kwargs> find_PlutoSDR(const SoapySDR::Kwargs &args)
 {
+    results.clear();
 
-    if (!results.empty())
-        results.clear();
+    const std::string wanted = args.count("uri") != 0        ? args.at("uri")
+                               : args.count("hostname") != 0 ? "ip:" + args.at("hostname")
+                                                             : "";
+    if (!host_from_uri(wanted).empty())
+    {
+        find_at(wanted, args);
+        return results;
+    }
 
     ssize_t ret = 0;
     iio_context *ctx = nullptr;
@@ -167,68 +224,26 @@ static std::vector<SoapySDR::Kwargs> find_PlutoSDR(const SoapySDR::Kwargs &args)
                 args.at("tezuka_format");  // CS16, CS12, CS8, AD8-B32, AD6-B32
         }
 
-        options["device"] = "PlutoSDR";
-        if (ret == 0)
+        for (ssize_t i = 0; i < ret; i++)
         {
-            iio_context_info_list_free(info);
-            iio_scan_context_destroy(scan_ctx);
-
-            // no devices discovered, the user must specify a hostname
-            if (args.count("hostname") == 0)
+            const std::string uri = found_uri(info, ret, i);
+            // if a uri is wanted, the discovered one must match
+            if (!wanted.empty() && uri != wanted)
                 continue;
-
-            // try to connect at the specified hostname
-            ctx = iio_create_network_context(args.at("hostname").c_str());
+            ctx = iio_create_context_from_uri(ipv4_uri(uri).c_str());
             if (ctx == nullptr)
-                continue;  // failed to connect
-            options["hostname"] = args.at("hostname");
-
-            std::ostringstream label_str;
-            label_str << options["device"] << " #0 " << options["hostname"];
-            options["label"] = label_str.str();
-
-            add_device(options, options["hostname"], args);
-            if (ctx != nullptr)
-                iio_context_destroy(ctx);
-        }
-        else
-        {
-            for (int i = 0; i < ret; i++)
+                continue;
+            if (is_pluto(ctx))
             {
-
-                ctx = iio_create_context_from_uri(iio_context_info_get_uri(info[i]));
-                if (ctx != nullptr)
-                {
-                    options["uri"] = std::string(iio_context_info_get_uri(info[i]));
-                    options["device"] = std::string(iio_context_info_get_description(info[i]));
-                    // check if discovered libiio context can be a PlutoSDR (and not some other
-                    // sensor),
-                    // it must contain "ad9361-phy", "cf-ad9361-lpc" and "cf-ad9361-dds-core-lpc"
-                    // devices
-                    iio_device *dev = iio_context_find_device(ctx, "ad9361-phy");
-                    iio_device *rx_dev = iio_context_find_device(ctx, "cf-ad9361-lpc");
-                    iio_device *tx_dev = iio_context_find_device(ctx, "cf-ad9361-dds-core-lpc");
-
-                    if (dev != nullptr && rx_dev != nullptr && tx_dev != nullptr)
-                    {
-                        // if uri is specified in kwargs, discovered uri must match
-                        if (args.count("uri") == 0 || options["uri"] == args.at("uri"))
-                        {
-                            std::ostringstream label_str;
-                            label_str << options["device"] << " #" << i << " " << options["uri"];
-                            options["label"] = label_str.str();
-
-                            add_device(options, host_from_uri(options["uri"]), args);
-                        }
-                    }
-
-                    if (ctx != nullptr)
-                        iio_context_destroy(ctx);
-                }
+                options["uri"] = uri;
+                options["device"] = iio_context_info_get_description(info[i]);
+                options["label"] = options["device"] + " #" + std::to_string(i) + " " + uri;
+                add_device(options, host_from_uri(uri), args);
             }
-            iio_context_info_list_free(info);
-            iio_scan_context_destroy(scan_ctx);
+            iio_context_destroy(ctx);
         }
+        iio_context_info_list_free(info);
+        iio_scan_context_destroy(scan_ctx);
     }
     return results;
 }

@@ -363,6 +363,29 @@ std::string host_from_uri(const std::string &uri)
     return host;
 }
 
+std::string ipv4_uri(const std::string &uri)
+{
+    const std::string host = host_from_uri(uri);
+    if (host.empty() || host.find(':') != std::string::npos)
+        return uri;
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    IoLoop io;
+    uv_getaddrinfo_t dns;
+    if (uv_getaddrinfo(io.uv(), &dns, nullptr, host.c_str(), nullptr, &hints) != 0)
+        return uri;
+    std::string result = uri;
+    if (dns.addrinfo != nullptr)
+        result.replace(
+            3, host.size(),
+            addr_str(ntohl(reinterpret_cast<const struct sockaddr_in *>(dns.addrinfo->ai_addr)
+                               ->sin_addr.s_addr)));
+    uv_freeaddrinfo(dns.addrinfo);
+    return result;
+}
+
 bool query_caps(const NetConfig &cfg, Caps &caps, std::string &err)
 {
     caps = Caps();

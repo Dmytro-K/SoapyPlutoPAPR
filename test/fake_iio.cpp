@@ -163,6 +163,8 @@ extern "C"
     iio_context *iio_create_context_from_uri(const char *uri)
     {
         const bool usb = strncmp(uri, "usb:", 4) == 0;
+        if (!usb)  // these are opened by two threads
+            fake_iio.opened.push_back(uri);
         if (usb && usb_open.exchange(true))
             return nullptr;
         current = new iio_context;
@@ -410,6 +412,7 @@ extern "C"
 
     iio_scan_context *iio_create_scan_context(const char *, unsigned int)
     {
+        fake_iio.scans++;
         const char *const error = getenv("FAKE_IIO_SCAN");
         if (error != nullptr && strcmp(error, "none") == 0)
             return nullptr;

@@ -19,10 +19,13 @@ endif()
 
 # objects, not an archive: iqnet_core and these files need each other
 add_library(tezuka_under_test OBJECT
+    ../PlutoSDR_Registration.cpp
     ../PlutoSDR_Settings.cpp
     ../PlutoSDR_Streaming.cpp
     ../iqnet/iio_link.cpp
     fake_iio.cpp)
+# no search for real USB devices
+target_compile_options(tezuka_under_test PRIVATE $<$<NOT:$<BOOL:${MSVC}>>:-UHAS_LIBUSB1>)
 # the fake replaces libad9361 as well
 target_compile_definitions(tezuka_under_test PUBLIC HAS_AD9361_IIO)
 if(WIN32)

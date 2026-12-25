@@ -2,6 +2,7 @@
 #include "radio.hpp"
 
 #include "convert.hpp"
+#include "net.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -33,8 +34,8 @@ void SharedContext::open(const IioApi &api, const std::string &uri)
     ctx = contexts[uri].lock();
     if (ctx)
         return;
-    iio_context *const c =
-        uri.empty() ? api.create_default_context() : api.create_context_from_uri(uri.c_str());
+    iio_context *const c = uri.empty() ? api.create_default_context()
+                                       : api.create_context_from_uri(ipv4_uri(uri).c_str());
     if (c == nullptr)
         throw Error(IQNET_ERR_CONNECT, "no device context found");
     ctx.reset(c, api.context_destroy);
